@@ -31,7 +31,6 @@ step 1):
 from __future__ import annotations
 
 import contextlib
-import threading
 
 import pytest
 
@@ -43,86 +42,12 @@ from device.velocity_controller import (
     move_to_ff,
 )
 from device.streaming_controller import track
-from tests.fakes.fake_mount import FakeMountClient
-
-
-# ---------------------------------------------------------------------------
-# Deterministic clock + mount recorder
-# ---------------------------------------------------------------------------
-
-
-class FakeClock:
-    """Monotonic clock whose ``now`` only advances on ``sleep``.
-
-    The movers read ``monotonic()``/``time()`` many times per tick (never
-    advancing) and pace with a single ``sleep``/``wait`` per tick (advancing
-    by exactly the requested delta). The ``FakeMountClient`` integrates its
-    plant from the same ``time()``, so the whole loop is reproducible.
-    """
-
-    def __init__(self, base: float = 1_000_000.0) -> None:
-        self.now = float(base)
-
-    def time(self) -> float:
-        return self.now
-
-    def monotonic(self) -> float:
-        return self.now
-
-    def sleep(self, dt: float) -> None:
-        if dt and dt > 0:
-            self.now += float(dt)
-
-
-class ClockEvent(threading.Event):
-    """A stop-signal ``Event`` whose ``wait(timeout)`` advances the clock.
-
-    The streaming controller paces with ``stop_signal.wait(timeout)`` rather
-    than ``time.sleep``; routing that through the shared clock keeps the
-    streaming trace as deterministic as the velocity-controller traces.
-    """
-
-    def __init__(self, clock: FakeClock) -> None:
-        super().__init__()
-        self._clock = clock
-
-    def wait(self, timeout: float | None = None) -> bool:
-        if timeout and timeout > 0:
-            self._clock.sleep(timeout)
-        return self.is_set()
-
-
-class RecordingMount:
-    """Wraps a ``FakeMountClient`` and records every ``scope_speed_move``.
-
-    Capturing at the ``method_sync`` boundary records BOTH the lockout-aware
-    ``speed_move`` wrapper calls AND the raw ``_motor_stop_on_exit`` /
-    streaming ``finally`` motor-stops, uniformly. The recorded list of
-    ``(speed, angle, dur_sec)`` integer tuples IS the golden trace.
-    """
-
-    def __init__(self, inner: FakeMountClient) -> None:
-        self._inner = inner
-        self.commands: list[tuple[int, int, int]] = []
-
-    def method_sync(self, method: str, params=None):
-        if method == "scope_speed_move":
-            p = params or {}
-            self.commands.append(
-                (
-                    int(p.get("speed", 0)),
-                    int(p.get("angle", 0)),
-                    int(p.get("dur_sec", 0)),
-                )
-            )
-        return self._inner.method_sync(method, params)
-
-    def set_position(self, *args, **kwargs) -> None:
-        self._inner.set_position(*args, **kwargs)
-
-    @property
-    def state(self):
-        return self._inner.state
+from tests.fakes.fake_mount import (
+    ClockEvent,
+    FakeClock,
+    FakeMountClient,
+    RecordingMount,
+)
 
 
 class _AnalyticProvider:

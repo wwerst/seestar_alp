@@ -52,6 +52,7 @@ from device.geometry import (
     unwrap_az_series,  # noqa: F401 — re-exported for external importers
     wrap_pm180,
 )
+from device.motor_reply import motion_reply_ok
 from device.servo_core import AngleConv, AxisMode, MagFn, servo_tick
 
 
@@ -133,6 +134,40 @@ def _rate_to_speed(rate_degs: float) -> int:
     return int(round(abs(rate_degs) * SPEED_PER_DEG_PER_SEC))
 
 
+class MotionCommandError(RuntimeError):
+    """The mount did not acknowledge a speed command. Its state is uncertain."""
+
+
+class MotionCancelled(Exception):
+    """A caller requested cancellation of an in-progress move."""
+
+
+def _check_cancelled(stop_signal: threading.Event | None) -> None:
+    if stop_signal is not None and stop_signal.is_set():
+        raise MotionCancelled("move cancelled")
+
+
+def _wait_motion(delay: float, stop_signal: threading.Event | None) -> None:
+    if stop_signal is None:
+        time.sleep(delay)
+    elif stop_signal.wait(timeout=delay):
+        raise MotionCancelled("move cancelled")
+
+
+def _send_speed_move(cli: MountClient, speed: int, angle: int, dur_sec: int) -> None:
+    # A lost reply can mean the command is already active. Never retry it.
+    operation = "scope_speed_move" if speed else "motor-stop"
+    try:
+        reply = cli.method_sync(
+            "scope_speed_move",
+            {"speed": int(speed), "angle": int(angle), "dur_sec": int(dur_sec)},
+        )
+    except Exception as exc:
+        raise MotionCommandError(f"{operation} failed: {exc}") from exc
+    if not motion_reply_ok(reply):
+        raise MotionCommandError(f"{operation} not acknowledged: {reply!r}")
+
+
 def speed_move(cli: MountClient, speed: int, angle: int, dur_sec: int) -> None:
     """Issue a single scope_speed_move. Caller owns sequencing / timing.
 
@@ -145,66 +180,50 @@ def speed_move(cli: MountClient, speed: int, angle: int, dur_sec: int) -> None:
     # module in minimal environments (scripts, unit tests of other parts).
     from device.sun_safety import SunSafetyLocked, sun_safety_is_locked_out
 
-    if sun_safety_is_locked_out():
+    if sun_safety_is_locked_out(getattr(cli, "device", None)):
         raise SunSafetyLocked(
             "sun-safety emergency lockout active — speed_move refused"
         )
-    cli.method_sync(
-        "scope_speed_move",
-        {"speed": int(speed), "angle": int(angle), "dur_sec": int(dur_sec)},
-    )
+    _send_speed_move(cli, speed, angle, dur_sec)
+
+
+def stop_motion(
+    cli: MountClient, *, telescope_id: int | None = None, dur_sec: int = 1
+) -> None:
+    """Stop even during lockout, except while the monitor owns a bounded jog."""
+    from device.sun_safety import sun_safety_jog_in_progress
+
+    if telescope_id is None:
+        telescope_id = getattr(cli, "device", None)
+    if sun_safety_jog_in_progress(telescope_id):
+        logger.warning("motor-stop skipped: sun-safety jog in progress")
+        return
+    _send_speed_move(cli, 0, 0, dur_sec)
 
 
 @contextmanager
 def _motor_stop_on_exit(cli: MountClient) -> Iterator[None]:
-    """Guarantee a motor-stop ``scope_speed_move(0, 0, 1)`` on context
-    exit, including via exception.
-
-    Used to wrap the FF-tick loops in ``move_azimuth_to_ff``,
-    ``move_elevation_to_ff``, and ``move_to_ff``. Without this, a
-    ``SunSafetyLocked`` (or any other exception) raised mid-loop bypasses
-    the post-loop cleanup ``speed_move(cli, 0, 0, 1)``, leaving the motor
-    free-running until the firmware ``dur_sec`` TTL expires
-    (``VC_CMD_DUR_S`` = 5 s; bounded uncommanded motion of up to
-    ``v_max × VC_CMD_DUR_S`` ≈ 30°). With this guard the cleanup is
-    always issued.
-
-    Calls ``cli.method_sync`` **directly** rather than the lockout-aware
-    ``speed_move`` wrapper — otherwise a ``SunSafetyLocked``-mid-loop
-    would also block the cleanup path, which is exactly the failure
-    mode this guards against.
-
-    Exception: while the ``SunSafetyMonitor``'s emergency jog-away is
-    executing, the raw stop is skipped. The mid-loop ``SunSafetyLocked``
-    that triggers this exit is raised ~tens of ms after the monitor fires
-    its jog, so a stop issued here would truncate the jog and strand the
-    mount inside the sun cone. The jog's own firmware ``dur_sec`` bounds
-    that motion, so skipping cannot leave the motor free-running. Mirrors
-    ``LiveTrackSession._run`` / ``CalibrateMotionSession._run``.
-    """
+    """End every FF loop with a checked stop, including after cancellation."""
     try:
         yield
-    finally:
-        from device.sun_safety import sun_safety_jog_in_progress
-
-        if sun_safety_jog_in_progress(getattr(cli, "device", None)):
-            logger.warning(
-                "motor-stop on FF tick-loop exit skipped: sun-safety jog in progress"
-            )
-        else:
-            try:
-                cli.method_sync(
-                    "scope_speed_move",
-                    {"speed": 0, "angle": 0, "dur_sec": 1},
-                )
-            except Exception:
-                logger.warning("motor-stop on FF tick-loop exit failed", exc_info=True)
+    except BaseException as primary:
+        try:
+            stop_motion(cli)
+        except MotionCommandError as cleanup:
+            logger.warning("motor-stop on FF tick-loop exit failed", exc_info=True)
+            # A failed stop must not look like a successful cancellation.
+            raise MotionCommandError(f"{primary}; {cleanup}") from primary
+        raise
+    else:
+        stop_motion(cli)
 
 
 def wait_for_mount_idle(
     cli: MountClient,
     timeout_s: float,
     poll_s: float = 0.3,
+    *,
+    stop_signal: threading.Event | None = None,
 ) -> tuple[bool, float]:
     """Poll mount state until move_type == "none" or timeout.
 
@@ -214,6 +233,7 @@ def wait_for_mount_idle(
     t0 = time.monotonic()
     deadline = t0 + timeout_s
     while time.monotonic() < deadline:
+        _check_cancelled(stop_signal)
         try:
             resp = cli.method_sync("get_device_state", {"keys": ["mount"]})
             mt = resp["result"]["mount"].get("move_type", "none")
@@ -221,7 +241,7 @@ def wait_for_mount_idle(
                 return True, time.monotonic() - t0
         except Exception:
             pass
-        time.sleep(poll_s)
+        _wait_motion(poll_s, stop_signal)
     return False, time.monotonic() - t0
 
 
@@ -239,6 +259,8 @@ def measure_altaz(cli: MountClient, loc: EarthLocation) -> tuple[float, float]:
 def measure_altaz_timed(
     cli: MountClient,
     loc: EarthLocation,
+    *,
+    stop_signal: threading.Event | None = None,
 ) -> tuple[float, float, Optional[float]]:
     """Read raw motor-encoder alt/az + firmware timestamp.
 
@@ -263,6 +285,7 @@ def measure_altaz_timed(
     del loc  # intentionally unused; raw encoder values are location-agnostic
 
     def _call_once():
+        _check_cancelled(stop_signal)
         resp = cli.method_sync("scope_get_horiz_coord")
         if not isinstance(resp, dict) or "result" not in resp:
             return None, resp
@@ -277,7 +300,7 @@ def measure_altaz_timed(
 
     resp, raw = _call_once()
     if resp is None:
-        time.sleep(0.1)
+        _wait_motion(0.1, stop_signal)
         resp, raw = _call_once()
     if resp is None:
         raise RuntimeError(
@@ -1116,6 +1139,7 @@ def move_to_ff(
     settle_max_s: float = 5.0,
     converged_ticks_required: int = 2,
     force_cum_az_target: Optional[float] = None,
+    stop_signal: threading.Event | None = None,
 ) -> tuple[float, float, dict]:
     """Closed-loop FF+FB 2-axis mover — az and el simultaneously.
 
@@ -1132,11 +1156,13 @@ def move_to_ff(
 
     Convergence: waits until BOTH axes are within `arrive_tolerance_deg`
     for `converged_ticks_required` consecutive ticks, or
-    `settle_max_s` expires.
+    `settle_max_s` expires. A set `stop_signal` interrupts waits and raises
+    MotionCancelled after stopping any active move.
     """
     import math
     from device.trajectory import scurve_profile_2d, trapezoidal_profile_2d
 
+    _check_cancelled(stop_signal)
     if profile not in ("trapezoid", "scurve"):
         raise ValueError(f"unknown profile {profile!r}")
 
@@ -1243,7 +1269,9 @@ def move_to_ff(
 
     max_traj_dur = max(traj_az.total_duration, traj_el.total_duration)
     if max_traj_dur == 0.0:
-        measured_alt, measured_az = measure_altaz(cli, loc)
+        measured_alt, measured_az, _ = measure_altaz_timed(
+            cli, loc, stop_signal=stop_signal
+        )
         stats["final_residual_az_deg"] = wrap_pm180(target_az_deg - measured_az)
         stats["final_residual_el_deg"] = target_el_deg - measured_alt
         stats["final_residual_deg"] = stats["final_residual_az_deg"]
@@ -1265,7 +1293,7 @@ def move_to_ff(
             kp_pos=kp_pos,
         )
 
-    _, _, fw_t_start = measure_altaz_timed(cli, loc)
+    _, _, fw_t_start = measure_altaz_timed(cli, loc, stop_signal=stop_signal)
     t_wall_start = time.monotonic()
 
     tick_dts: list[float] = []
@@ -1282,7 +1310,9 @@ def move_to_ff(
             now = time.monotonic()
             t_rel = now - t_wall_start
 
-            measured_alt, measured_az, fw_t_now = measure_altaz_timed(cli, loc)
+            measured_alt, measured_az, fw_t_now = measure_altaz_timed(
+                cli, loc, stop_signal=stop_signal
+            )
             if az_tracker is not None:
                 az_tracker.update(measured_az)
 
@@ -1341,6 +1371,7 @@ def move_to_ff(
             speed_cmd = cmd.speed
             angle_cmd = cmd.angle
 
+            _check_cancelled(stop_signal)
             speed_move(cli, speed_cmd, angle_cmd, cmd.dur_sec)
             stats["commands_issued"] += 1
 
@@ -1402,15 +1433,17 @@ def move_to_ff(
             next_tick_t = t_wall_start + tick_idx * tick_dt
             sleep_dt = next_tick_t - time.monotonic()
             if sleep_dt > 0:
-                time.sleep(sleep_dt)
+                _wait_motion(sleep_dt, stop_signal)
 
     # Reached only on clean break.
     stats["commands_issued"] += 1
-    wait_for_mount_idle(cli, timeout_s=3.0)
+    wait_for_mount_idle(cli, timeout_s=3.0, stop_signal=stop_signal)
     if settle_s > 0:
-        time.sleep(settle_s)
+        _wait_motion(settle_s, stop_signal)
 
-    measured_alt, measured_az = measure_altaz(cli, loc)
+    measured_alt, measured_az, _ = measure_altaz_timed(
+        cli, loc, stop_signal=stop_signal
+    )
     stats["final_residual_az_deg"] = wrap_pm180(target_az_deg - measured_az)
     stats["final_residual_el_deg"] = target_el_deg - measured_alt
     stats["final_residual_deg"] = stats["final_residual_az_deg"]
@@ -1728,10 +1761,13 @@ def angular_distance_deg(
 # ---------------------------------------------------------------------------
 
 
-def ensure_scenery_mode(cli: MountClient) -> None:
+def ensure_scenery_mode(
+    cli: MountClient, *, stop_signal: threading.Event | None = None
+) -> None:
     """Enter scenery (terrestrial) view mode (no target)."""
+    _check_cancelled(stop_signal)
     cli.method_sync("iscope_start_view", {"mode": "scenery"})
-    time.sleep(1.5)
+    _wait_motion(1.5, stop_signal)
 
 
 def issue_slew(

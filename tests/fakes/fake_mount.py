@@ -15,6 +15,7 @@ injectable `time_fn`) so tests can drive it deterministically.
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 
@@ -31,6 +32,7 @@ def _wrap_pm180(deg: float) -> float:
 class FakeMountState:
     # Mount encoder position. `az` is wrapped to [-180, +180). `el` is raw.
     az_wrapped_deg: float = 0.0
+    cum_az_deg: float = 0.0
     el_deg: float = 0.0
     # Per-axis simulated velocity (deg/s).
     v_az_degs: float = 0.0
@@ -59,18 +61,23 @@ class FakeMountClient:
         k_dc: float = 0.996,
         substep_s: float = 0.05,
         time_fn=time.time,
+        az_limits_deg: tuple[float, float] | None = None,
+        el_limits_deg: tuple[float, float] | None = None,
     ) -> None:
         self._model = FirstOrderLagModel()
         self._model.tau = tau_s
         self._model.k_dc = k_dc
         self._substep_s = float(substep_s)
         self._time_fn = time_fn
+        self._az_limits = az_limits_deg
+        self._el_limits = el_limits_deg
         self.state = FakeMountState()
         self.state.last_advance_t = self._time_fn()
 
     # --------- test helpers ----------
 
     def set_position(self, az_deg: float = 0.0, el_deg: float = 0.0) -> None:
+        self.state.cum_az_deg = float(az_deg)
         self.state.az_wrapped_deg = _wrap_pm180(az_deg)
         self.state.el_deg = float(el_deg)
         self.state.v_az_degs = 0.0
@@ -121,6 +128,8 @@ class FakeMountClient:
             return
         while t < t_now:
             step = min(self._substep_s, t_now - t)
+            if t < self.state.cmd_expire_t:
+                step = min(step, self.state.cmd_expire_t - t)
             cmd_az = self.state.cmd_v_az_degs if t < self.state.cmd_expire_t else 0.0
             cmd_el = self.state.cmd_v_el_degs if t < self.state.cmd_expire_t else 0.0
             v_az_next = self._model.predict_rate(self.state.v_az_degs, cmd_az, step)
@@ -128,11 +137,98 @@ class FakeMountClient:
             # Trapezoidal position integration.
             dpos_az = 0.5 * (self.state.v_az_degs + v_az_next) * step
             dpos_el = 0.5 * (self.state.v_el_degs + v_el_next) * step
-            new_az = _wrap_pm180(self.state.az_wrapped_deg + dpos_az)
+            new_az = self.state.cum_az_deg + dpos_az
             new_el = self.state.el_deg + dpos_el
-            self.state.az_wrapped_deg = new_az
+            if self._az_limits:
+                lo, hi = self._az_limits
+                if not lo <= new_az <= hi:
+                    new_az = min(hi, max(lo, new_az))
+                    v_az_next = 0.0
+            if self._el_limits:
+                lo, hi = self._el_limits
+                if not lo <= new_el <= hi:
+                    new_el = min(hi, max(lo, new_el))
+                    v_el_next = 0.0
+            self.state.cum_az_deg = new_az
+            self.state.az_wrapped_deg = _wrap_pm180(new_az)
             self.state.el_deg = new_el
             self.state.v_az_degs = v_az_next
             self.state.v_el_degs = v_el_next
             t += step
         self.state.last_advance_t = t_now
+        if t_now >= self.state.cmd_expire_t:
+            self.state.cmd_v_az_degs = self.state.cmd_v_el_degs = 0.0
+
+
+class FakeClock:
+    """Monotonic clock whose ``now`` only advances on ``sleep``.
+
+    The movers read ``monotonic()``/``time()`` many times per tick (never
+    advancing) and pace with a single ``sleep``/``wait`` per tick (advancing
+    by exactly the requested delta). The ``FakeMountClient`` integrates its
+    plant from the same ``time()``, so the whole loop is reproducible.
+    """
+
+    def __init__(self, base: float = 1_000_000.0) -> None:
+        self.now = float(base)
+
+    def time(self) -> float:
+        return self.now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, dt: float) -> None:
+        if dt and dt > 0:
+            self.now += float(dt)
+
+
+class ClockEvent(threading.Event):
+    """A stop-signal ``Event`` whose ``wait(timeout)`` advances the clock.
+
+    The streaming controller paces with ``stop_signal.wait(timeout)`` rather
+    than ``time.sleep``; routing that through the shared clock keeps the
+    streaming trace as deterministic as the velocity-controller traces.
+    """
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__()
+        self._clock = clock
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if not self.is_set() and timeout and timeout > 0:
+            self._clock.sleep(timeout)
+        return self.is_set()
+
+
+class RecordingMount:
+    """Wraps a ``FakeMountClient`` and records every ``scope_speed_move``.
+
+    Capturing at the ``method_sync`` boundary records BOTH the lockout-aware
+    ``speed_move`` wrapper calls AND the raw ``_motor_stop_on_exit`` /
+    streaming ``finally`` motor-stops, uniformly. The recorded list of
+    ``(speed, angle, dur_sec)`` integer tuples IS the golden trace.
+    """
+
+    def __init__(self, inner: FakeMountClient) -> None:
+        self._inner = inner
+        self.commands: list[tuple[int, int, int]] = []
+
+    def method_sync(self, method: str, params=None):
+        if method == "scope_speed_move":
+            p = params or {}
+            self.commands.append(
+                (
+                    int(p.get("speed", 0)),
+                    int(p.get("angle", 0)),
+                    int(p.get("dur_sec", 0)),
+                )
+            )
+        return self._inner.method_sync(method, params)
+
+    def set_position(self, *args, **kwargs) -> None:
+        self._inner.set_position(*args, **kwargs)
+
+    @property
+    def state(self):
+        return self._inner.state
