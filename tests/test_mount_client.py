@@ -548,3 +548,49 @@ def test_failed_async_send_is_not_reported_as_success():
         dev, {"method": "get_device_state"}, asynchronous=True
     )
     assert result["unconfirmed"] and "error" in result
+
+
+def test_session_timeout_and_late_stops(monkeypatch):
+    from device import motion_authority
+    from types import SimpleNamespace
+
+    clock = [0]
+    monkeypatch.setattr(
+        motion_authority, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    guard = motion_authority.MotionAuthority(TID)
+    op = guard.claim(remote=True)
+    with guard.operation(op):
+        old = guard.capture()
+        guard.preempt()
+        assert guard.allowed("stop", old)
+    clock[0] = 61
+    next_op = guard.claim()
+    assert not guard.allowed("stop", old)
+    assert not guard.release(op)
+    with pytest.raises(RuntimeError), guard.operation(op):
+        pytest.fail("stale worker renewed")
+    assert guard.release(next_op)
+    guard.note_velocity_write("stop", {"id": 1})
+    guard.note_velocity_write("jog", {"id": 2, "params": {"speed": 237, "dur_sec": 5}})
+    guard.stopped(1)
+    with pytest.raises(RuntimeError):
+        guard.claim()
+    guard.note_velocity_write("stop", {"id": 3})
+    guard.stopped(3)
+    assert guard.claim()
+
+
+def test_remote_release_survives_disconnect():
+    from device.motion_authority import MotionAuthority
+
+    dev = _CannedSeestar(None, connected=False)
+    dev._motion = MotionAuthority(TID)
+    op = dev._motion.claim(remote=True)
+    telescope.seestar_dev[TID] = dev
+    resp = _Resp()
+    telescope.action().on_put(
+        _Req("end_motion", {"motion_session": op}), resp, devnum=TID
+    )
+    assert json.loads(resp.text)["Value"] is True
+    assert dev._motion.claim()

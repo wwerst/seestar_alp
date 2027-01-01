@@ -708,8 +708,8 @@ class Seestar:
                                 sock.sendall(
                                     payload.encode()
                                 )  # TODO: would utf-8 or unicode_escaped help here
-                                if kind == "jog":
-                                    self._motion.note_jog(message)
+                                if kind in ("jog", "stop"):
+                                    self._motion.note_velocity_write(kind, message)
                                 return True
                             except OSError as e:
                                 # Retire the socket before releasing the lock, so
@@ -1398,7 +1398,7 @@ class Seestar:
             from device.motion_authority import motion_kind
 
             if motion_kind(data) == "stop":
-                self._motion.stopped()
+                self._motion.stopped(cur_cmdid)
         return reply
 
     def _record_rtt(self, latency_s: float) -> None:
@@ -1793,7 +1793,7 @@ class Seestar:
         except Exception as exc:
             self.logger.warning("force_stop_goto: stop_slew raised %s", exc)
         with self._admission_lock:
-            if command is not self._goto:
+            if command is not self._goto or (command and not motion_reply_ok(result)):
                 return {"ok": motion_reply_ok(result), "stop_slew_result": result}
             self.mark_goto_status_as_stopped()
             self.mark_op_state("goto_target", "stopped")
@@ -1873,11 +1873,11 @@ class Seestar:
             data["params"]["mosaic"] = params["mosaic"]
         return send(data, "AutoGoto")
 
-    def begin_motion(self):
+    def begin_motion(self, *, remote=False):
         with self._admission_lock:
             if self.is_goto() or self._scheduler_thread_alive():
                 raise RuntimeError("Mount is busy")
-            return self._motion.claim()
+            return self._motion.claim(remote=remote)
 
     def _send_goto(self, data, event):
         with self._admission_lock:
@@ -1967,7 +1967,7 @@ class Seestar:
         return safe
 
     # {"method":"scope_goto","params":{"ra":1.2345,"dec":75.0}}
-    def _slew_to_ra_dec(self, params, *, timeout_s=600):
+    def start_scope_goto(self, params):
         in_ra = params[0]
         in_dec = params[1]
         self.logger.info(f"slew to {in_ra}, {in_dec}")
@@ -1982,7 +1982,10 @@ class Seestar:
             "params": {"ra": in_ra, "dec": in_dec},
         }
         # A raw scope_goto emits ScopeGoto, without an AutoGoto plate solve.
-        if not send(data, "ScopeGoto"):
+        return send(data, "ScopeGoto")
+
+    def _slew_to_ra_dec(self, params, *, timeout_s=600):
+        if not self.start_scope_goto(params):
             return False
         if timeout_s == 600:
             return self.wait_end_op("goto_target")
@@ -2021,6 +2024,8 @@ class Seestar:
                 return None
             if command and not command.terminal:
                 command.cancelled = True
+                if command.event == "ScopeGoto":
+                    self._motion.require_idle(True)
             # A terminal event can arrive during this RPC. Keep admission
             # closed until the stop can no longer affect a newer command.
             self._goto_stops += 1
@@ -2029,20 +2034,25 @@ class Seestar:
                 {"method": "iscope_stop_view", "params": {"stage": "AutoGoto"}}
             )
             confirmed = motion_reply_ok(result)
-            if command and command.event == "ScopeGoto" and not command.terminal:
+            if command and command.event == "ScopeGoto" and command.cancelled:
                 # A view-stop acknowledgement alone cannot establish that a
                 # raw mount slew ended. Check the firmware's mount state.
                 state = self.send_message_param_sync({"method": "get_device_state"})
                 info = state.get("result") if isinstance(state, dict) else None
                 mount = info.get("mount") if isinstance(info, dict) else None
                 confirmed = isinstance(mount, dict) and mount.get("move_type") == "none"
+                if confirmed:
+                    self._motion.require_idle(False)
+                    if not motion_reply_ok(result):
+                        result = {"result": 0, "reconciled": True}
             with self._admission_lock:
                 if confirmed and (command is None or not command.terminal):
                     self.mark_goto_status_as_stopped()
                 elif not confirmed:
                     self.logger.warning(
-                        "Unconfirmed stop; waiting for a terminal event."
+                        "Unconfirmed stop. Verify mount idle before retrying."
                     )
+                    return {"error": "Mount stop unconfirmed", "unconfirmed": True}
             return result
         finally:
             with self._admission_lock:
@@ -2184,10 +2194,7 @@ class Seestar:
         }
         if in_speed == 0:
             self._motion.preempt()
-        ok = motion_reply_ok(send(data))
-        if in_speed == 0 and ok:
-            self._motion.stopped()
-        return ok
+        return motion_reply_ok(send(data))
 
     def _start_auto_focus(self):
         self.logger.info("start auto focus...")
@@ -4210,9 +4217,11 @@ class Seestar:
         while True:
             if command:
                 with self._admission_lock:
+                    if command.cancelled:
+                        return False
                     if command.terminal:
                         return command.terminal == "complete"
-                    if self._goto is not command or command.cancelled:
+                    if self._goto is not command:
                         return False
                     state = self.event_state.get(command.event, {}).get("state")
             elif in_op_name == "goto_target":

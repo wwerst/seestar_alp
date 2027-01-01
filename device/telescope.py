@@ -178,6 +178,16 @@ def _dispatch_method(dev, params, *, asynchronous=False, operation=None):
     from device.motion_authority import motion_kind
 
     kind = motion_kind(params)
+    if params.get("method") == "scope_goto":
+        if operation is not None or not hasattr(dev, "start_scope_goto"):
+            return {"error": "ScopeGoto requires a single unreserved device"}
+        fields = params["params"]
+        coords = (
+            [fields["ra"], fields["dec"]] if isinstance(fields, dict) else fields[:2]
+        )
+        if not dev.start_scope_goto(coords):
+            return {"error": "ScopeGoto refused or unconfirmed"}
+        return "async request sent." if asynchronous else {"result": 0}
     if operation is not None:
         if asynchronous or not getattr(dev, "_motion", None):
             raise RuntimeError("Invalid motion session transport")
@@ -217,7 +227,9 @@ class action:
         parameters = get_request_field("Parameters", req)
         if devnum == 0:
             cur_dev = seestar_federation
-        elif devnum not in seestar_dev or not seestar_dev[devnum].is_connected:
+        elif devnum not in seestar_dev or (
+            action_name != "end_motion" and not seestar_dev[devnum].is_connected
+        ):
             err = DevNotConnectedException("device not connected.")
             resp.text = PropertyResponse(None, req, err).json
             return
@@ -235,7 +247,7 @@ class action:
                 if not devnum:
                     raise ValueError("Motion sessions require a single device")
                 if action_name == "begin_motion":
-                    result = cur_dev.begin_motion()
+                    result = cur_dev.begin_motion(remote=True)
                 else:
                     result = cur_dev._motion.release(operation)
                 resp.text = MethodResponse(req, value=result).json

@@ -49,9 +49,10 @@ and `end_motion` and include the returned `motion_session` in each
 `method_sync` envelope. Upgrade the server and worker together. An older
 server that cannot grant a reservation will refuse a new worker. Stop the
 current owner before switching between tracking, calibration, a schedule
-and a manual goto. A reservation lives in the device process. If a client
-dies without releasing it, verify the mount is stationary, stop all users
-of that device and restart SSC before resuming.
+and a manual goto. HTTP reservations expire after 60 seconds without
+session traffic. If a client dies, confirm the mount is stationary before
+taking over. A raw goto that could not be stopped blocks new operations.
+After checking the hardware, retry the stop to confirm firmware idle.
 
 **If a schedule reports an unconfirmed stop**, check the actual firmware
 view and issue a checked stack stop before restarting. A missing start reply

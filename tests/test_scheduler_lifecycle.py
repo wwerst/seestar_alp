@@ -363,3 +363,34 @@ def test_failed_pause_keeps_cleanup_obligation_and_blocks_next_panel(
     monkeypatch.setattr(scope, "send_message_param_sync", lambda msg: {"result": 0})
     scope.stop_stack()
     assert not scope.schedule["is_stacking"] and not scope._stack_uncertain
+
+
+def test_force_stop_does_not_release_moving_scope_goto(scope, monkeypatch):
+    from device.telescope import _dispatch_method
+
+    def send(msg):
+        if msg["method"] == "get_device_state":
+            return {"result": {"mount": {"move_type": "goto"}}}
+        return {"result": 0}
+
+    monkeypatch.setattr(scope, "send_message_param_sync", send)
+    result = _dispatch_method(scope, {"method": "scope_goto", "params": [1, 2]})
+    assert result["result"] == 0 and scope.is_goto()
+    assert not scope.force_stop_goto()["ok"]
+    assert scope.is_goto()
+    with pytest.raises(RuntimeError):
+        scope.begin_motion()
+    scope.mark_op_state("ScopeGoto", "complete")
+    assert not scope.wait_end_op("goto_target", timeout_s=0)
+    # A late completion cannot undo a failed idle read.
+    with pytest.raises(RuntimeError):
+        scope.begin_motion()
+    monkeypatch.setattr(
+        scope,
+        "send_message_param_sync",
+        lambda msg: {"result": {"mount": {"move_type": "none"}}}
+        if msg["method"] == "get_device_state"
+        else {"result": 0},
+    )
+    assert scope.force_stop_goto()["ok"]
+    assert scope.begin_motion()
