@@ -15,7 +15,7 @@ transports satisfy it:
   localhost request/response per tick today (hundreds of ms under a saturated
   uplink), and the firmware round-trip floor is ~10-30 ms.
 
-``get_mount_client`` picks the in-process transport when the target telescope
+``get_mount_client`` picks the in-process transport when the local telescope
 is registered *and* connected in this process, and falls back to HTTP
 otherwise. The choice is behaviour-identical: the HTTP path is a pure
 identity transform on the RPC payload (the server wraps the raw firmware
@@ -141,16 +141,11 @@ def get_mount_client(
 ) -> Any:
     """Return a MountClient for ``telescope_id``.
 
-    Prefers :class:`InProcessMount` when the telescope is registered and
-    connected in this process; otherwise returns an :data:`HttpMount`
-    (AlpacaClient) that reaches the running app over localhost. Both expose
-    the same ``method_sync`` surface and an int ``.device``, so no
-    downstream mover/streaming code changes with the transport.
-
-    ``host``/``port`` are only consulted for the HTTP fallback; ``port``
-    defaults to ``Config.port`` when None. Pass ``force_http=True`` to skip
-    the in-process shortcut (e.g. a dry-run or a remote scope); when left
-    None the ``[mount_client] force_http`` config escape hatch is honoured.
+    For localhost on the configured Alpaca port, prefer :class:`InProcessMount`
+    when the telescope is registered and connected. Device numbers are local
+    to one Alpaca server, so other endpoints always use HTTP. Pass
+    ``force_http=True`` to also use HTTP locally. When omitted, this option
+    defaults to ``[mount_client] force_http`` in the configuration.
     """
     from device.config import Config
 
@@ -158,10 +153,13 @@ def get_mount_client(
         # Read the toml directly so no new Config attribute is required.
         force_http = bool(Config.get_toml("mount_client", "force_http", False))
 
-    if not force_http:
+    resolved_port = int(port) if port is not None else int(Config.port)
+    local = host.lower() in ("localhost", "127.0.0.1") and resolved_port == int(
+        Config.port
+    )
+    if local and not force_http:
         dev = _lookup_connected_device(telescope_id)
         if dev is not None:
             return InProcessMount(dev, int(telescope_id))
 
-    resolved_port = int(port) if port is not None else int(Config.port)
     return HttpMount(host, resolved_port, int(telescope_id))

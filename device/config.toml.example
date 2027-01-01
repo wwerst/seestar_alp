@@ -106,15 +106,10 @@ jog_speed = 1440
 jog_duration_s = 6
 
 [mount_client]
-# Transport for the servo control loops (live-tracking, calibrate-motion,
-# rotation-calibration). By default the control loop talks to the mount
-# in-process when the telescope is registered and connected in this
-# process, skipping the localhost Alpaca HTTP round-trip it otherwise pays
-# on every servo tick. The choice is behaviour-identical — the HTTP path is
-# a pure identity transform on the RPC payload. Set force_http = true to
-# always use the HTTP transport instead (escape hatch for debugging or if a
-# transport-specific issue is ever suspected). Default false (in-process
-# when available).
+# Live tracking and calibration can call a connected local telescope
+# directly when using localhost on the configured Alpaca port. Other
+# endpoints always use HTTP. Set this to true to use HTTP locally too,
+# including the Alpaca action hooks and per-request logging.
 force_http = false
 
 [logging]

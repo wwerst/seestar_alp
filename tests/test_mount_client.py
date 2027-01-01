@@ -299,6 +299,17 @@ def test_factory_returns_inprocess_when_registered_and_connected():
     assert dev.calls == [{"method": "scope_get_horiz_coord"}]
 
 
+@pytest.mark.parametrize("host, port", [("remote.example", 5555), ("127.0.0.1", 5556)])
+def test_explicit_endpoint_wins_over_same_id_local_device(monkeypatch, host, port):
+    from device.config import Config
+
+    monkeypatch.setattr(Config, "port", 5555)
+    telescope.seestar_dev[TID] = _CannedSeestar({"result": None}, connected=True)
+    client = get_mount_client(TID, host=host, port=port, force_http=False)
+    assert isinstance(client, HttpMount)
+    assert client.base == f"http://{host}:{port}/api/v1/telescope/{TID}"
+
+
 def test_factory_falls_back_to_http_when_unregistered():
     # Registry cleared by the fixture.
     client = get_mount_client(TID, port=1234)
