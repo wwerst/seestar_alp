@@ -5371,6 +5371,10 @@ def _live_tracker_status_dict(status):
         "phase": status.phase,
         "elapsed_s": status.elapsed_s,
         "exit_reason": status.exit_reason,
+        "absolute_mode": getattr(status, "absolute_mode", False),
+        "acquisition_error_deg": getattr(status, "acquisition_error_deg", None),
+        "sky_err_rms": getattr(status, "sky_err_rms", None),
+        "sky_err_peak": getattr(status, "sky_err_peak", None),
         "heading_deg": status.heading_deg,
         "heading_locked": status.heading_locked,
         "d_az_deg": status.d_az_deg,
@@ -5407,7 +5411,7 @@ class LiveTrackerTargetsResource:
 
         try:
             catalog = get_catalog(telescope_id)
-        except (ValueError, OSError) as exc:
+        except (TypeError, KeyError, ValueError, OSError) as exc:
             resp.status = falcon.HTTP_400
             resp.media = {"error": str(exc)}
             return
@@ -7352,11 +7356,9 @@ class CalibrateNighttimeCaptureResource:
     With the default :class:`SeestarPlateSolver` the firmware solves
     its live view, so the body needs no ``image_path``. The field is
     still accepted (and forwarded) so the ``solve-field`` workstation
-    fallback can be exercised end-to-end. The handler reads the
-    current encoder via the calibrate-motion session if one is alive
-    (so the encoder snapshot is consistent with the capture moment);
-    otherwise the body must include ``encoder_az_deg`` /
-    ``encoder_el_deg``.
+    fallback can be exercised end-to-end. Only existing images accept
+    caller-supplied axes. For a live solve, require an idle, settled
+    mount and read both axes from the device.
     """
 
     @staticmethod
@@ -7374,24 +7376,22 @@ class CalibrateNighttimeCaptureResource:
             return
         image_path = body.get("image_path")
         image_path = str(image_path) if image_path else None
-        # Encoder snapshot: prefer body fields; fall back to motion session.
         enc_az = body.get("encoder_az_deg")
         enc_el = body.get("encoder_el_deg")
-        if enc_az is None or enc_el is None:
-            from device.calibrate_motion import get_calibrate_motion_manager
-
-            ms = get_calibrate_motion_manager().get(int(telescope_id))
-            if ms is not None and ms.is_alive():
-                st = ms.status()
-                enc_az = st.cur_cum_az_deg
-                enc_el = st.cur_el_deg
+        if not image_path:
+            try:
+                enc_az, enc_el = _make_nighttime_auto_encoder_func(telescope_id)()
+            except Exception as exc:
+                resp.status = falcon.HTTP_409
+                resp.media = {"error": str(exc)}
+                return
         if enc_az is None or enc_el is None:
             resp.status = falcon.HTTP_400
             resp.content_type = "application/json"
             resp.text = json.dumps(
                 {
                     "error": "encoder position unavailable; supply "
-                    "encoder_az_deg/encoder_el_deg or start a motion session"
+                    "encoder_az_deg/encoder_el_deg for an existing image"
                 }
             )
             return
@@ -7510,131 +7510,40 @@ def _auto_run_status_dict(status) -> dict:
 
 
 def _make_nighttime_auto_slew_func(telescope_id: int, timeout_s: float = 120.0):
-    """Build the (az, alt) → success slew callback used by the auto-runner.
-
-    Sends ``scope_goto`` directly and listens on the event bus for the
-    ``ScopeGoto`` state=complete event, bypassing
-    ``Seestar._slew_to_ra_dec`` / ``wait_end_op("goto_target")``. The
-    legacy path polls ``event_state["AutoGoto"]`` for the completion
-    state, but firmware 7.32 emits ``ScopeGoto`` events instead and
-    never updates ``AutoGoto`` — so the legacy path hangs forever on
-    every goto. Doing our own event-bus subscription is the same
-    pattern :meth:`Seestar.request_plate_solve_sync` already uses for
-    ``PlateSolve``, just for the slew.
-    """
-    import threading as _threading
-
-    from device import telescope as _telescope_module
-    from device.sun_safety import is_sun_safe
+    """Use the same tracked ScopeGoto and checked timeout stop as visibility."""
+    from device.calibrate_motion import get_calibrate_motion_manager
 
     def slew(az_deg: float, alt_deg: float) -> bool:
-        ra_hours, dec_deg = _azel_to_radec_for_telescope(az_deg, alt_deg, telescope_id)
-        sun_safe, reason = is_sun_safe(az_deg % 360.0, alt_deg)
-        if not sun_safe:
-            logger.info(
-                "auto-calibrate: refusing slew (az=%.1f° alt=%.1f°): %s",
-                az_deg,
-                alt_deg,
-                reason,
-            )
-            return False
-        dev = _telescope_module.get_seestar_device(int(telescope_id))
-        if dev is None:
-            raise RuntimeError(
-                f"auto-calibrate: telescope {telescope_id} not available"
-            )
-
-        # Defensively stop the calibrate-motion streaming controller if a
-        # page reload restarted it after auto-run began. Two velocity
-        # sources on the same mount yield "equipment is moving" 203
-        # errors on every scope_goto; one shot at the top of the run is
-        # not enough when the page can re-engage it asynchronously.
-        try:
-            from device.calibrate_motion import get_calibrate_motion_manager
-
-            mm = get_calibrate_motion_manager().get(int(telescope_id))
-            if mm is not None and mm.is_alive():
-                logger.info("auto-calibrate: stopping motion session before slew")
-                mm.stop(timeout=2.0)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("auto-calibrate: pre-slew motion-stop failed: %s", exc)
-
-        done = _threading.Event()
-        holder: dict = {}
-
-        def _on_event(sender, **_kw):
-            if not isinstance(sender, dict):
-                return
-            if sender.get("Event") != "ScopeGoto":
-                return
-            state = sender.get("state")
-            if state == "complete":
-                holder["ok"] = True
-                done.set()
-            elif state in ("fail", "cancel"):
-                holder["ok"] = False
-                holder["err"] = sender.get("error") or f"scope_goto state={state}"
-                done.set()
-
-        dev.eventbus.connect(_on_event)
-        try:
-            ack = dev.send_message_param_sync(
-                {"method": "scope_goto", "params": [ra_hours, dec_deg]}
-            )
-            if isinstance(ack, dict) and "error" in ack:
-                # Firmware refused the goto outright (e.g. equipment-
-                # busy). Surface as a failure so the runner records it
-                # and moves on.
-                logger.warning("auto-calibrate: scope_goto refused: %s", ack)
-                return False
-            if not done.wait(timeout=float(timeout_s)):
-                logger.warning(
-                    "auto-calibrate: scope_goto did not complete within %.0fs",
-                    float(timeout_s),
-                )
-                return False
-            if not holder.get("ok"):
-                logger.warning(
-                    "auto-calibrate: scope_goto failed: %s",
-                    holder.get("err"),
-                )
-                return False
-            return True
-        finally:
-            try:
-                dev.eventbus.disconnect(_on_event)
-            except Exception:  # noqa: BLE001
-                pass
+        motion = get_calibrate_motion_manager().get(int(telescope_id))
+        if motion is not None and motion.is_alive():
+            motion.stop(timeout=2.0)
+            if motion.is_alive():
+                raise RuntimeError("Calibration motion has not stopped")
+        return _horizontal_slew(telescope_id, az_deg, alt_deg, timeout_s=timeout_s)
 
     return slew
 
 
 def _make_nighttime_auto_encoder_func(telescope_id: int):
-    """Build the encoder-readout callback used by the auto-runner.
-
-    Prefers the calibrate-motion session's last-tick reading when one
-    is alive (cheap, in-process). Falls back to a direct mount RPC via
-    ``measure_altaz_timed`` so the auto-runner works whether or not the
-    operator is also driving the page UI.
-    """
-    from device.alpaca_client import AlpacaClient
-    from astropy.coordinates import EarthLocation
+    """Read a fresh pose only after firmware reports a stationary mount."""
+    from device.mount_client import get_mount_client
+    from device.velocity_controller import measure_altaz_timed
 
     def read_encoder() -> tuple[float, float]:
         from device.calibrate_motion import get_calibrate_motion_manager
 
-        ms = get_calibrate_motion_manager().get(int(telescope_id))
-        if ms is not None and ms.is_alive():
-            st = ms.status()
-            if st.cur_cum_az_deg is not None and st.cur_el_deg is not None:
-                return float(st.cur_cum_az_deg), float(st.cur_el_deg)
-        # Fall back to a direct mount read. ``measure_altaz_timed``
-        # ignores the EarthLocation arg, so a placeholder is fine.
-        from device.velocity_controller import measure_altaz_timed
-
-        cli = AlpacaClient("127.0.0.1", int(Config.port), int(telescope_id))
-        loc = EarthLocation.from_geodetic(0, 0, 0)
-        alt_deg, az_deg, _ = measure_altaz_timed(cli, loc)
+        motion = get_calibrate_motion_manager().get(int(telescope_id))
+        if motion is not None and motion.is_alive():
+            status = motion.status()
+            if status.jog_az_degs or status.jog_el_degs or not motion.is_settled():
+                raise RuntimeError("Wait for the jog to settle before capture")
+        cli = get_mount_client(int(telescope_id))
+        state = cli.method_sync("get_device_state")
+        result = state.get("result") if isinstance(state, dict) else None
+        mount = result.get("mount") if isinstance(result, dict) else None
+        if not isinstance(mount, dict) or mount.get("move_type") != "none":
+            raise RuntimeError("Wait for confirmed mount idle before capturing")
+        alt_deg, az_deg, _ = measure_altaz_timed(cli, None)
         return float(az_deg), float(alt_deg)
 
     return read_encoder
@@ -7718,7 +7627,7 @@ class CalibrateNighttimeAutoStartResource:
             get_nighttime_manager,
             pick_auto_calibration_targets,
         )
-        from scripts.trajectory.observer import build_site, fetch_telescope_lonlat
+        from scripts.trajectory.observer import fetch_telescope_lonlat
 
         try:
             body = req.media or {}
@@ -7783,7 +7692,14 @@ class CalibrateNighttimeAutoStartResource:
             resp.content_type = "application/json"
             resp.text = json.dumps({"error": f"GPS unavailable: {exc}"})
             return
-        site = build_site(lat_deg=lat, lon_deg=lon, alt_m=2.0)
+        if (
+            abs(lat - session.site.lat_deg) > 1e-5
+            or abs(lon - session.site.lon_deg) > 1e-5
+        ):
+            resp.status = falcon.HTTP_409
+            resp.media = {"error": "Observer changed. Restart nighttime calibration."}
+            return
+        site = session.site
         candidates = pick_auto_calibration_targets(
             site,
             max_mag=max_mag,
@@ -7874,86 +7790,45 @@ def _azel_to_radec_for_telescope(
     in this codebase.
     """
     from astropy import units as u
-    from astropy.coordinates import AltAz, EarthLocation, ICRS, SkyCoord
+    from astropy.coordinates import AltAz, EarthLocation, FK5, SkyCoord
     from astropy.time import Time
-    from device.alpaca_client import AlpacaClient
-    from scripts.trajectory.observer import fetch_telescope_lonlat
+    from device.scope_state import observer_site
 
-    if t_unix is None:
-        t_unix = time.time()
-    cli = AlpacaClient("127.0.0.1", int(Config.port), int(telescope_id))
-    lat, lon = fetch_telescope_lonlat(cli)
+    site = observer_site(telescope_id)
+    obstime = Time(time.time() if t_unix is None else t_unix, format="unix")
     loc = EarthLocation.from_geodetic(
-        lon=lon * u.deg, lat=lat * u.deg, height=2.0 * u.m
+        lon=site.lon_deg * u.deg, lat=site.lat_deg * u.deg, height=site.alt_m * u.m
     )
     altaz = SkyCoord(
         az=az_deg * u.deg,
         alt=alt_deg * u.deg,
-        frame=AltAz(obstime=Time(t_unix, format="unix"), location=loc),
+        frame=AltAz(obstime=obstime, location=loc),
     )
-    icrs = altaz.transform_to(ICRS())
-    ra_hours = float(icrs.ra.hour)
-    dec_deg = float(icrs.dec.deg)
-    return ra_hours, dec_deg
+    # Seestar.get_altaz_from_eq parses numeric inputs as FK5 of date.
+    equatorial = altaz.transform_to(FK5(equinox=obstime))
+    return float(equatorial.ra.hour), float(equatorial.dec.deg)
+
+
+def _horizontal_slew(telescope_id, az_deg, alt_deg, *, timeout_s):
+    from device import sun_safety as ss
+
+    dev = telescope.get_seestar_device(int(telescope_id))
+    site = ss.scope_site(telescope_id, dev.site_altaz_frame)
+    safe, reason = ss.is_sun_safe(az_deg % 360, alt_deg, **ss.sun_options(site))
+    if not safe:
+        logger.warning("Horizontal slew refused: %s", reason)
+        return False
+    ra, dec = _azel_to_radec_for_telescope(az_deg, alt_deg, telescope_id)
+    if not dev._slew_to_ra_dec([ra, dec], timeout_s=timeout_s):
+        raise RuntimeError("ScopeGoto failed or timed out")
+    return True
 
 
 def _make_visibility_slew_func(telescope_id: int):
-    """Build the ``slew_func`` callback for a telescope.
-
-    Converts (az, alt) → (RA, Dec) for the current time, runs the
-    same sun-safety pre-flight that ``Seestar._slew_to_ra_dec`` uses,
-    and dispatches the slew through the device's
-    ``_slew_to_ra_dec`` (which runs sun-safety again as
-    defense-in-depth and waits for the goto to complete).
-
-    Mapper contract:
-      * returns ``True``  → slew completed; mapper proceeds to plate solve.
-      * returns ``False`` → sun-safety refusal; mapper counts toward
-        sun-refusal abort threshold.
-      * raises Exception  → transient/system failure; mapper counts
-        toward consecutive-system-errors abort threshold.
-
-    A ``method_sync(scope_goto, ...)`` call would *not* invoke
-    ``_slew_to_ra_dec`` (the action handler forwards directly to
-    ``send_message_param_sync``), which is why we go via the device
-    object instead of the HTTP action.
-    """
-    from device import telescope as _telescope_module
-    from device.sun_safety import is_sun_safe
+    """False means solar refusal. Other failures count as system errors."""
 
     def slew(az_deg: float, alt_deg: float) -> bool:
-        ra_hours, dec_deg = _azel_to_radec_for_telescope(az_deg, alt_deg, telescope_id)
-        # Sun-safety pre-check at the (az, alt) we were asked to slew
-        # to. ``_slew_to_ra_dec`` checks again from the resolved
-        # ra/dec → altaz path; the explicit check here lets us
-        # distinguish a sun-safety refusal (return False) from a
-        # mount/RPC error (raise) for the mapper.
-        sun_safe, reason = is_sun_safe(az_deg % 360.0, alt_deg)
-        if not sun_safe:
-            logger.info(
-                "visibility map: refusing slew (az=%.1f° alt=%.1f°): %s",
-                az_deg,
-                alt_deg,
-                reason,
-            )
-            return False
-        dev = _telescope_module.get_seestar_device(int(telescope_id))
-        if dev is None:
-            raise RuntimeError(
-                f"visibility map: telescope {telescope_id} not available"
-            )
-        ok = dev._slew_to_ra_dec([ra_hours, dec_deg])
-        if not ok:
-            # We pre-checked sun safety, so a False here is most likely
-            # a mount/RPC error or a race where conditions changed
-            # between our check and the device's check. Treat as a
-            # transient system error so the mapper backs off rather
-            # than poisoning the posterior with a false sun refusal.
-            raise RuntimeError(
-                f"_slew_to_ra_dec returned False (ra_hours={ra_hours:.4f} "
-                f"dec_deg={dec_deg:.4f})"
-            )
-        return True
+        return _horizontal_slew(telescope_id, az_deg, alt_deg, timeout_s=600)
 
     return slew
 
@@ -8833,6 +8708,8 @@ class TelescopePositionResource(BaseResource):
         # a move now spends an extra RPC in the sun pre-flight; without the
         # lock the stop could reach the mount first and the move would then
         # run for its full dur_sec after the joystick was released.
+        from device.motor_reply import motion_reply_ok
+
         with _joystick_lock_for(telescope_id):
             if distance == 0:
                 # A stop must normally always pass, except while the sun-safety
@@ -8843,7 +8720,7 @@ class TelescopePositionResource(BaseResource):
                 if _sun_safety_jog_in_progress_for(telescope_id):
                     refused = "stop suppressed: sun-safety jog in progress"
                 else:
-                    do_action_device(
+                    reply = do_action_device(
                         "method_sync",
                         telescope_id,
                         {
@@ -8851,6 +8728,8 @@ class TelescopePositionResource(BaseResource):
                             "params": {"speed": 0, "angle": 0, "dur_sec": 3},
                         },
                     )
+                    if not motion_reply_ok((reply or {}).get("Value")):
+                        refused = "stop unconfirmed by device"
             elif _sun_safety_locked_out(telescope_id):
                 # Cheap in-process check, polled every 250 ms by the joystick:
                 # no device RPC while the emergency lockout holds the mount.
@@ -8868,12 +8747,14 @@ class TelescopePositionResource(BaseResource):
                     except Exception as exc:
                         logger.warning(f"position: move_scope failed: {exc}")
                         ok = False
-                    if ok is False:
+                    if isinstance(ok, dict):
+                        ok = bool(ok) and all(value is True for value in ok.values())
+                    if ok is not True:
                         refused = "move refused by the device motion guard"
                 else:
                     # Fallback for devices without an in-process move_scope
                     # (remote/federation front ends): the original raw command.
-                    do_action_device(
+                    reply = do_action_device(
                         "method_sync",
                         telescope_id,
                         {
@@ -8885,17 +8766,18 @@ class TelescopePositionResource(BaseResource):
                             },
                         },
                     )
-        if read_back:
+                    if not motion_reply_ok((reply or {}).get("Value")):
+                        refused = "move refused or unconfirmed by device"
+        dev = _joystick_move_device(telescope_id)
+        if read_back and dev is not None and not refused and int(telescope_id) != 0:
             method_sync("scope_get_equ_coord", telescope_id, id=420)
-            # do_action_device('scope_speed_move', telescope_id, {
-            #     "speed": int(distance * 5), "angle": angle, "dur_sec": 1
-            # })
-        # xxx: Get current Alt-Az position?
-        dev = telescope.get_seestar_device(telescope_id)
 
         resp.status = falcon.HTTP_200
         resp.content_type = "application/text"
-        resp.text = f'<div class="row"><div class="col">RA</div><div class="col">{dev.ra}</div></div> <div class="row"><div class="col">Dec</div><div class="col">{dev.dec}</div></div>'
+        resp.text = ""
+        if dev is not None and int(telescope_id) != 0:
+            resp.text = f'<div class="row"><div class="col">RA</div><div class="col">{dev.ra}</div></div> <div class="row"><div class="col">Dec</div><div class="col">{dev.dec}</div></div>'
+
         if refused:
             resp.text += f' <div class="row"><div class="col">{refused}</div></div>'
 

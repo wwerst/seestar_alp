@@ -76,18 +76,29 @@ def visibility_app(monkeypatch, tmp_path):
         lambda _cli: (34.0, -118.0),
     )
 
+    from astropy.coordinates import EarthLocation
+
     class _FakeDevice:
-        def _slew_to_ra_dec(self, params):  # noqa: D401
+        site_altaz_frame = EarthLocation.from_geodetic(-118, 34, 83)
+
+        def _slew_to_ra_dec(self, params, *, timeout_s):
+            assert timeout_s == 600
             return True
 
     monkeypatch.setattr(
         "device.telescope.get_seestar_device", lambda _tid: _FakeDevice()
     )
+
     # The visibility slew callback also pre-checks ``is_sun_safe``
     # before dispatching to ``_slew_to_ra_dec``. Pin it to "safe" so
     # the test isn't sensitive to the sun's actual position at run
     # time.
-    monkeypatch.setattr("device.sun_safety.is_sun_safe", lambda az, alt: (True, ""))
+    def check_site(az, alt, **options):
+        assert abs(options["lat_deg"] - 34) < 1e-6
+        assert abs(options["lon_deg"] + 118) < 1e-6
+        return True, ""
+
+    monkeypatch.setattr("device.sun_safety.is_sun_safe", check_site)
 
     def _do_action_device(action, dev_num, parameters, is_schedule=False):
         # Plate solve: simulate a solved result.
