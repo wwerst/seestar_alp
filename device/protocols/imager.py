@@ -37,6 +37,7 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
         # Binary headers echo a single byte of the request ID. Reserve one
         # distinct slot per outstanding fetch until its reply or disconnect.
         self._stack_requests: dict[int, Callable[[np.ndarray], bool]] = {}
+        self.on_image_disconnect: Optional[Callable[[], None]] = None
         self.imaging_listener = SeestarImagerProtocol.ImagingListener(self)
         self.add_listener(self.imaging_listener)
 
@@ -57,6 +58,11 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
         def on_disconnect(self):
             with self.protocol.lock:
                 self.protocol._stack_requests.clear()
+                self.protocol.latest_image = None
+                self.protocol.raw_img = None
+                self.protocol.raw_img_size = [None, None]
+                if self.protocol.on_image_disconnect is not None:
+                    self.protocol.on_image_disconnect()
 
     # enable mode - stream, preview, stacking
 
@@ -71,6 +77,9 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
         # Keep the conventional ID 23 when there is no overlap. IDs 21/22
         # are reserved for preview, and ID 2 for heartbeats.
         with self.lock:
+            source = self._s
+            if source is None:
+                return False
             for request_id in range(23, 256):
                 if request_id not in self._stack_requests:
                     self._stack_requests[request_id] = on_image
@@ -82,7 +91,8 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
         # A timeout leaves delivery uncertain. Keep the slot reserved, so
         # a late frame can never be associated with a newer request.
         return self.send_message(
-            f'{{"id": {request_id}, "method": "get_stacked_img"}}\r\n'
+            f'{{"id": {request_id}, "method": "get_stacked_img"}}\r\n',
+            expected_socket=source,
         )
 
     def stop_preview(self):
@@ -211,12 +221,14 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
         if self.is_connected():
             with self.lock:
                 source = self._s
-            header = self.recv_exact(80)
+                if source is None:
+                    return
+            header = self.recv_exact(80, expected_socket=source)
             size, _id, width, height = self.parse_header(header)
             data = None
             if size is not None:
                 # ts = time()
-                data = self.recv_exact(size)
+                data = self.recv_exact(size, expected_socket=source)
                 # te = time()
                 # print(f'imaging receive took {te - ts:2.4f} seconds')
 
@@ -236,7 +248,7 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
                         on_image = self._stack_requests.pop(_id, None)
                     if on_image is None:
                         return
-                    self.handle_stack(width, height, data, on_image)
+                    self.handle_stack(width, height, data, on_image, source=source)
 
                 self._received_frame += 1
                 if self.raw_img is not None:
@@ -327,7 +339,7 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
             # save the raw frames
             pass
 
-    def handle_stack(self, width, height, data, on_image=None):
+    def handle_stack(self, width, height, data, on_image=None, *, source=None):
         try:
             with zipfile.ZipFile(BytesIO(data)) as archive:
                 raw = archive.read("raw_data")
@@ -347,6 +359,8 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
             except Exception as exc:
                 self.logger.error(f"Exception in stack image consumer: {exc}")
         with self.lock:
+            if source is not None and source is not self._s:
+                return
             self.raw_img = raw
             self.raw_img_size = [width, height]
             self.latest_image = stacked

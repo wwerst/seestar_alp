@@ -62,6 +62,7 @@ class FakeComm:
         self.StarProcessors = []
         self.lock = threading.RLock()
         self._stack_requests = {}
+        self._s = object()
         self.logger = _kwargs["logger"]
 
     def start(self):
@@ -70,7 +71,7 @@ class FakeComm:
     def is_connected(self):
         return self._connected
 
-    def send_message(self, msg):
+    def send_message(self, msg, *, expected_socket=None):
         self.sent.append(msg)
         return True
 
@@ -624,8 +625,28 @@ def test_disconnected_scope_serves_nothing_until_the_view_is_confirmed_again(
 
     imager.device.is_connected = True
     assert imager.get_snapshot() is None  # its view_state predates the drop
-    again = imager.get_snapshot()  # the refresh requested above has arrived
-    assert again is served
+    assert imager.get_snapshot() is None  # the new view alone is insufficient
+    _stack_event(imager, 5)
+    _stack_reply(imager, 90)
+    fresh = imager.get_snapshot()
+    assert fresh.stack_frame == 5 and fresh.etag != served.etag
+    assert np.all(imager._stack_image.image == 90)
+
+
+def test_imaging_reconnect_invalidates_cached_and_decoding_frames(monkeypatch):
+    imager = _reader(monkeypatch)
+    _stack_event(imager, 5)
+    _stack_reply(imager, 50)
+    assert imager.get_snapshot().stack_frame == 5
+    _stack_event(imager, 6)
+    decoding = imager.comm._stack_requests.pop(23)
+    SeestarImagerProtocol.ImagingListener(imager.comm).on_disconnect()
+    assert imager.get_snapshot() is None
+    assert decoding(np.full((2, 2, 3), 60, dtype=np.uint16)) is False
+    assert imager.get_snapshot() is None
+    _stack_reply(imager, 80)
+    assert imager.get_snapshot().stack_frame == 6
+    assert np.all(imager._stack_image.image == 80)
 
 
 def test_new_stack_with_an_equal_count_is_not_served_the_old_image(monkeypatch):

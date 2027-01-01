@@ -27,7 +27,8 @@ class AddOneProcessor:
 
 def make_protocol(monkeypatch):
     proto = SeestarImagerProtocol(DummyLogger(), "scope", 1, "127.0.0.1", 1234)
-    monkeypatch.setattr(proto, "send_message", lambda _msg: True)
+    proto._s = object()
+    monkeypatch.setattr(proto, "send_message", lambda _msg, **kw: True)
     return proto
 
 
@@ -91,7 +92,7 @@ def test_run_receive_message_routes_preview_and_stack(monkeypatch):
     monkeypatch.setattr(proto, "is_connected", lambda: True)
 
     packets = [b"h" * 80, b"p" * 1200]
-    monkeypatch.setattr(proto, "recv_exact", lambda _n: packets.pop(0))
+    monkeypatch.setattr(proto, "recv_exact", lambda _n, **kw: packets.pop(0))
     monkeypatch.setattr(proto, "parse_header", lambda _h: (1200, 21, 100, 200))
 
     preview_calls = []
@@ -107,7 +108,7 @@ def test_run_receive_message_routes_preview_and_stack(monkeypatch):
     assert proto.received_frame() == 1
 
     packets2 = [b"h" * 80, b"s" * 1200]
-    monkeypatch.setattr(proto, "recv_exact", lambda _n: packets2.pop(0))
+    monkeypatch.setattr(proto, "recv_exact", lambda _n, **kw: packets2.pop(0))
     monkeypatch.setattr(proto, "parse_header", lambda _h: (1200, 23, 111, 222))
 
     stack_calls = []
@@ -115,7 +116,7 @@ def test_run_receive_message_routes_preview_and_stack(monkeypatch):
     monkeypatch.setattr(
         proto,
         "handle_stack",
-        lambda w, h, d, callback: stack_calls.append((w, h, len(d))),
+        lambda w, h, d, callback, **kw: stack_calls.append((w, h, len(d))),
     )
 
     proto._run_receive_message()
@@ -142,7 +143,7 @@ def test_stack_replies_use_binary_header_request_id(monkeypatch):
             archive.writestr("raw_data", bytes([value]) * 1200)
         data = buf.getvalue()
         packets = [b"h" * 80, data]
-        monkeypatch.setattr(proto, "recv_exact", lambda _n: packets.pop(0))
+        monkeypatch.setattr(proto, "recv_exact", lambda _n, **kw: packets.pop(0))
         monkeypatch.setattr(
             proto, "parse_header", lambda _h: (len(data), request_id, 30, 40)
         )
@@ -165,13 +166,13 @@ def test_run_receive_message_ignores_small_or_unknown_payloads(monkeypatch):
     proto = make_protocol(monkeypatch)
     monkeypatch.setattr(proto, "is_connected", lambda: True)
 
-    monkeypatch.setattr(proto, "recv_exact", lambda _n: b"x" * 80)
+    monkeypatch.setattr(proto, "recv_exact", lambda _n, **kw: b"x" * 80)
     monkeypatch.setattr(proto, "parse_header", lambda _h: (100, 21, 10, 10))
     proto._run_receive_message()
     assert proto.received_frame() == 0
 
     packets = [b"h" * 80, b"u" * 1200]
-    monkeypatch.setattr(proto, "recv_exact", lambda _n: packets.pop(0))
+    monkeypatch.setattr(proto, "recv_exact", lambda _n, **kw: packets.pop(0))
     monkeypatch.setattr(proto, "parse_header", lambda _h: (1200, 99, 10, 10))
     proto._run_receive_message()
     assert proto.received_frame() == 0

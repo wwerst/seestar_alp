@@ -44,11 +44,13 @@ class SeestarBinaryProtocol(SocketBase):
         def on_disconnect(self):
             pass
 
-    def send_message(self, data):
+    def send_message(self, data, *, expected_socket=None):
         # Minimize time holding lock
         with self.lock:
             soc = self._s if self.is_connected() else None
 
+        if expected_socket is not None and soc is not expected_socket:
+            return False
         if soc is not None:
             self.logger.debug(f"sending message: {data}")  # temp made info
             try:
@@ -62,9 +64,14 @@ class SeestarBinaryProtocol(SocketBase):
                 return False
             except IOError as e:
                 if e.errno == errno.EPIPE:
-                    self.disconnect()
-                    if self.reconnect():
+                    with self.lock:
+                        if soc is not self._s:
+                            return False
+                        self.disconnect()
+                    # A correlated request ID belongs to one connection.
+                    if self.reconnect() and expected_socket is None:
                         return self.send_message(data)
+                    return False
             except socket.error as e:
                 self.logger.error(f"Send Socket error: {e}")
                 # self.disconnect()
@@ -75,13 +82,15 @@ class SeestarBinaryProtocol(SocketBase):
             self.logger.warning(f"Send Socket error: not connected: {data}")
             return False
 
-    def recv_exact(self, num):
+    def recv_exact(self, num, *, expected_socket=None):
         """Reads exactly num bytes from the socket, and returns the bytes, or None
         if no more bytes."""
         # Minimize time holding lock when reading from socket
         with self.lock:
             soc = self._s if self.is_connected() else None
 
+        if expected_socket is not None and soc is not expected_socket:
+            return None
         if soc is not None:
             data = None
             try:
@@ -93,7 +102,9 @@ class SeestarBinaryProtocol(SocketBase):
                 # todo : if general socket error, close socket, and kick off reconnect?
                 # todo : no route to host...
                 self.logger.error(f"Device {self.device_name}: read Socket error: {e}")
-                self.disconnect()
+                with self.lock:
+                    if soc is self._s:
+                        self.disconnect()
                 return None
 
             if data is None or len(data) == 0:
