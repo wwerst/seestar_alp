@@ -893,6 +893,8 @@ class _FakeMotionDelegate:
 
         cur_az, cur_el = self.mount()
         return SimpleNamespace(
+            anchor_az_deg=self.off_az,
+            anchor_el_deg=self.off_el,
             target_az_deg=self.target[0],
             target_el_deg=self.target[1],
             cur_cum_az_deg=cur_az,

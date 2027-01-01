@@ -425,6 +425,7 @@
     phase: 'init',
     err_az_deg: null, err_el_deg: null,
     jog_az_degs: 0, jog_el_degs: 0,
+    jog_id: null, jog_seq: 0,
     is_settled: false,
     exit_reason: null,
   };
@@ -845,40 +846,48 @@
     const v = JOG_SPEED_BY_STEP[state.stepDeg];
     return (typeof v === 'number' && isFinite(v)) ? v : 1.0;
   }
+  // One outstanding renewal per vector. A release sends a higher sequence
+  // immediately, even when the previous response is still in flight.
+  let jogTimer;
+  function sendJog(az, el) {
+    clearTimeout(jogTimer);
+    lastJog = {az, el};
+    const moving = az !== 0 || el !== 0;
+    const jog_id = motionState.jog_id;
+    const jog_seq = ++motionState.jog_seq;
+    const current = () => jog_id === motionState.jog_id && jog_seq === motionState.jog_seq;
+    fetch(`${motionRoot}/${moving ? 'jog' : 'freeze'}`, {
+      method: 'POST',
+      keepalive: !moving,
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({az_degs: az, el_degs: el, jog_id, jog_seq}),
+    }).then(r => {
+      if (!current() || !moving) return;
+      if (!r.ok) return freezeJogIfActive();
+      jogTimer = setTimeout(() => {
+        if (current() && heldKeys.size && motionState.active && !document.hidden) {
+          sendJog(az, el);
+        }
+      }, 250);
+    }).catch(() => {
+      if (moving && current()) freezeJogIfActive();
+    });
+  }
   function recomputeJog() {
-    if (!motionState.active) return;
+    if (!motionState.active || !motionState.jog_id) return;
     let dx = 0, dy = 0;
     if (heldKeys.has('ArrowLeft'))  dx -= 1;
     if (heldKeys.has('ArrowRight')) dx += 1;
     if (heldKeys.has('ArrowUp'))    dy += 1;
     if (heldKeys.has('ArrowDown'))  dy -= 1;
-    if (dx === 0 && dy === 0) {
-      if (lastJog.az !== 0 || lastJog.el !== 0) {
-        lastJog = {az: 0.0, el: 0.0};
-        // Send a freeze rather than a jog with zeros so the server
-        // can log the transition explicitly (and so a transient
-        // race against another /jog write is resolved decisively).
-        fetch(`${motionRoot}/freeze`, {method:'POST'}).catch(() => {});
-      }
-      return;
-    }
     const speed = currentJogSpeed();
-    // Diagonal rate equal to single-axis rate (each axis at `speed`).
     const az = dx * speed;
     const el = dy * speed;
-    if (az === lastJog.az && el === lastJog.el) return;
-    lastJog = {az, el};
-    fetch(`${motionRoot}/jog`, {
-      method:'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({az_degs: az, el_degs: el}),
-    }).catch(() => {});
+    if (az !== lastJog.az || el !== lastJog.el) sendJog(az, el);
   }
   function freezeJogIfActive() {
-    if (lastJog.az === 0 && lastJog.el === 0) return;
     heldKeys.clear();
-    lastJog = {az: 0, el: 0};
-    fetch(`${motionRoot}/freeze`, {method:'POST'}).catch(() => {});
+    if (lastJog.az !== 0 || lastJog.el !== 0) sendJog(0, 0);
   }
 
   document.addEventListener('keydown', (ev) => {
@@ -1155,8 +1164,16 @@
   // ---- motion-state polling + lifecycle ----
 
   function applyMotionStatus(s) {
-    const wasActive = motionState.active;
+    const changedSession = motionState.jog_id !== s.jog_id;
+    if (!s.active || changedSession || s.jog_seq > motionState.jog_seq) {
+      // Do not replay keys or delayed renewals into a different session.
+      clearTimeout(jogTimer);
+      heldKeys.clear();
+      lastJog = {az: 0, el: 0};
+    }
     motionState = Object.assign(motionState, {
+      jog_id: s.jog_id,
+      jog_seq: Math.max(changedSession ? 0 : motionState.jog_seq, s.jog_seq || 0),
       active: !!s.active,
       phase: s.phase || 'init',
       err_az_deg: s.err_az_deg,
@@ -1166,14 +1183,6 @@
       is_settled: !!s.is_settled,
       exit_reason: s.exit_reason || null,
     });
-    // If the user was already holding an arrow key before /start
-    // returned (motion not yet active), `recomputeJog` no-op'd at the
-    // keydown. On the false→true transition we re-apply the held keys
-    // so the jog actually begins instead of waiting for a fresh
-    // key transition.
-    if (!wasActive && motionState.active && heldKeys.size > 0) {
-      recomputeJog();
-    }
     if (!els.motionPill) return;
     let label, cls;
     if (!s.active) {
@@ -1238,6 +1247,7 @@
   }
 
   function stopMotionBeacon() {
+    freezeJogIfActive();
     // sendBeacon: fires reliably on pagehide / beforeunload (regular
     // fetch may be cancelled when the page tears down). Falls back to
     // synchronous fetch if Beacon isn't available.
@@ -1417,7 +1427,8 @@
     const azMaxInput = document.getElementById('cal-night-auto-azmax');
     const azMinVal = azMinInput && azMinInput.value !== '' ? parseFloat(azMinInput.value) : null;
     const azMaxVal = azMaxInput && azMaxInput.value !== '' ? parseFloat(azMaxInput.value) : null;
-    const body = {n_success_target: 3};
+    freezeJogIfActive();
+    const body = {n_success_target: 3, motion_id: motionState.jog_id};
     if (azMinVal !== null && !isNaN(azMinVal)) body.az_min_deg = azMinVal;
     if (azMaxVal !== null && !isNaN(azMaxVal)) body.az_max_deg = azMaxVal;
     try {

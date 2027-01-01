@@ -228,7 +228,9 @@ def test_session_jog_moves_target(monkeypatch, tmp_path):
     try:
         time.sleep(0.6)
         session.set_jog(1.0, 0.0)
-        time.sleep(1.0)
+        time.sleep(0.5)
+        session.set_jog(1.0, 0.0)
+        time.sleep(0.5)
         # The provider's get_target should reflect ~+1° on az from where
         # it started after 1 s at 1 °/s.
         az, _el = session.provider.get_target()
@@ -261,13 +263,8 @@ def test_session_double_start_raises(monkeypatch, tmp_path):
         session.stop(timeout=3.0)
 
 
-def test_session_outer_motor_stop_bypasses_sun_safety_lockout(monkeypatch, tmp_path):
-    """If the streaming controller's inner ``speed_move(0, 0, ...)`` cleanup
-    is refused mid-lockout (``SunSafetyLocked``), the session's outer
-    finally must still issue a direct ``method_sync('scope_speed_move',
-    {0,0,1})`` so the motor halts. Without the outer guard the previous
-    tick's command keeps running until its firmware ``dur_sec`` TTL.
-    """
+def test_session_motor_stop_bypasses_sun_safety_lockout(monkeypatch, tmp_path):
+    """The streaming exit stop bypasses the nonzero-command lockout."""
     import device.streaming_controller as sc
     from device.sun_safety import SunSafetyLocked
 
@@ -283,11 +280,6 @@ def test_session_outer_motor_stop_bypasses_sun_safety_lockout(monkeypatch, tmp_p
     )
     assert cli.state.last_cmd == (100, 0, 5)
 
-    # Refuse all subsequent ``speed_move`` calls to simulate sun-safety
-    # lockout. ``streaming_controller.track``'s tick loop and inner
-    # ``finally`` both go through this wrapper, so neither will issue a
-    # zero command. Only the outer ``method_sync`` we added to
-    # ``CalibrateMotionSession._run`` can clear the motor.
     def _refused(*_a, **_kw):
         raise SunSafetyLocked("test: lockout active")
 
@@ -305,22 +297,12 @@ def test_session_outer_motor_stop_bypasses_sun_safety_lockout(monkeypatch, tmp_p
         session.stop(timeout=3.0)
     assert not session.is_alive()
     assert cli.state.last_cmd == (0, 0, 1), (
-        "outer motor-stop did not bypass speed_move lockout; "
-        f"last_cmd={cli.state.last_cmd}"
+        f"motor-stop did not bypass speed_move lockout; last_cmd={cli.state.last_cmd}"
     )
 
 
-def test_session_outer_motor_stop_skipped_during_sun_safety_jog(monkeypatch, tmp_path):
-    """H1: companion to the lockout-bypass test above. While the sun-safety
-    monitor's emergency jog-away is in flight, the session's outer ``finally``
-    must SKIP the raw ``scope_speed_move(0, 0, 1)`` — issuing it would cancel
-    the jog-away and strand the mount inside the sun cone. The jog's firmware
-    ``dur_sec`` bounds the motion, so skipping cannot leave the motor running.
-
-    This mirrors the identical guard in ``CalibrationSession._run``,
-    ``LiveTrackSession`` and ``velocity_controller._motor_stop_on_exit`` — all
-    four raw-stop sites must skip under an active jog window.
-    """
+def test_session_motor_stop_skipped_during_sun_safety_jog(monkeypatch, tmp_path):
+    """Never truncate the sun monitor's emergency jog on session exit."""
     import device.streaming_controller as sc
     from device.sun_safety import SunSafetyLocked
 
@@ -336,14 +318,11 @@ def test_session_outer_motor_stop_skipped_during_sun_safety_jog(monkeypatch, tmp
     )
     assert cli.state.last_cmd == (100, 0, 5)
 
-    # Refuse every ``speed_move`` so the inner (streaming-controller) cleanup
-    # cannot zero the motor — the outer raw ``method_sync`` stop is then the
-    # only remaining path to a zero command, and the jog guard must skip it.
     def _refused(*_a, **_kw):
         raise SunSafetyLocked("test: lockout active")
 
     monkeypatch.setattr(sc, "speed_move", _refused)
-    # Emergency jog-away in flight → outer raw stop must be skipped.
+    # Emergency jog-away in flight → exit stop must be skipped.
     monkeypatch.setattr(
         "device.sun_safety.sun_safety_jog_in_progress", lambda tid=None: True
     )
@@ -359,10 +338,10 @@ def test_session_outer_motor_stop_skipped_during_sun_safety_jog(monkeypatch, tmp
     finally:
         session.stop(timeout=3.0)
     assert not session.is_alive()
-    # Outer raw stop skipped → the primed command is untouched; in particular
+    # Exit stop skipped → the primed command is untouched; in particular
     # ``last_cmd`` is NOT the (0, 0, 1) session-exit stop.
     assert cli.state.last_cmd == (100, 0, 5), (
-        "outer motor-stop fired during the sun-safety jog window; "
+        "motor-stop fired during the sun-safety jog window; "
         f"last_cmd={cli.state.last_cmd}"
     )
 
@@ -684,7 +663,7 @@ def test_session_run_loads_persisted_cable_wrap_state(monkeypatch, tmp_path):
 
     def _fake_track(cli, provider, **kwargs):
         captured["az_tracker"] = kwargs.get("az_tracker")
-        return types.SimpleNamespace(exit_reason="stop_signal", errors=[])
+        return types.SimpleNamespace(ok=True, exit_reason="stop_signal", errors=[])
 
     monkeypatch.setattr(cm, "track", _fake_track)
 

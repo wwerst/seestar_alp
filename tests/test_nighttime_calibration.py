@@ -1302,6 +1302,8 @@ def test_auto_manager_refuses_concurrent_runs(tmp_path, monkeypatch):
         poll_interval_s=0.01,
     )
     mgr = NighttimeAutoManager()
+    monkeypatch.setattr(nc, "_MANAGER", nc.NighttimeCalibrationManager())
+    nc.get_nighttime_manager().start(session)
     mgr.start(99, runner)
     try:
         with pytest.raises(RuntimeError, match="already"):
@@ -1309,3 +1311,52 @@ def test_auto_manager_refuses_concurrent_runs(tmp_path, monkeypatch):
     finally:
         block.set()
         runner.stop()
+
+
+def test_auto_handoff_requires_same_active_session_and_clean_manual_stop(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from device import calibrate_motion as cm
+    from device import nighttime_calibration as nc
+
+    manual = cm.CalibrateMotionManager()
+    night = nc.NighttimeCalibrationManager()
+    auto = nc.NighttimeAutoManager()
+    monkeypatch.setattr(cm, "_MANAGER", manual)
+    monkeypatch.setattr(nc, "_MANAGER", night)
+    monkeypatch.setattr(nc, "_AUTO_MANAGER", auto)
+    parent = night.start(_make_session(tmp_path, FakePlateSolver()))
+    runner = nc.NighttimeAutoRunner(parent, [], lambda *_: False, lambda: (0, 0))
+    started = threading.Event()
+    monkeypatch.setattr(runner, "start", started.set)
+    night.stop(99)
+    with pytest.raises(RuntimeError, match="matching active"):
+        auto.start(99, runner)
+    replacement = night.start(_make_session(tmp_path, FakePlateSolver()))
+    with pytest.raises(RuntimeError, match="matching active"):
+        auto.start(99, runner)
+    runner.session = replacement
+
+    manual_stop = threading.Event()
+    status = SimpleNamespace(jog_id="current", phase="track")
+    motion = SimpleNamespace(
+        is_alive=lambda: not manual_stop.is_set(),
+        stop=lambda timeout: manual_stop.set(),
+        status=lambda: status,
+    )
+    monkeypatch.setattr(manual, "get", lambda _: motion)
+    with pytest.raises(RuntimeError, match="session changed"):
+        auto.start(99, runner, motion_id="stale")
+    assert not manual_stop.is_set()
+    status.phase = "error"
+    with pytest.raises(RuntimeError, match="did not stop cleanly"):
+        auto.start(99, runner, motion_id="current")
+    assert manual_stop.is_set()
+    assert not started.is_set()
+    manual_stop.clear()
+    status.phase = "done"
+    auto.start(99, runner, motion_id="current")
+    assert manual_stop.is_set()
+    assert started.is_set()

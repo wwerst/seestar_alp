@@ -1747,11 +1747,11 @@ class CalibrationSession:
         # for the target so the check is in sky frame regardless of the
         # prior calibration's accuracy. Plate-solve seeded slews use the
         # mount-frame seed (operator-chosen) — sun-check that too.
-        from device.sun_safety import is_sun_safe as _is_sun_safe
+        from device.sun_safety import is_sun_safe as _is_sun_safe, monitor_options
 
         sun_safe, sun_reason = _is_sun_safe(
             float(true_az) % 360.0,
-            float(true_el),
+            float(true_el), **monitor_options(self.telescope_id)
         )
         if sun_safe and ts.kind == TargetKind.PLATESOLVE:
             # The seed is sent to the mount as an encoder target, so with a
@@ -1767,7 +1767,7 @@ class CalibrationSession:
             )
             sun_safe, sun_reason = _is_sun_safe(
                 float(seed_sky_az) % 360.0,
-                float(seed_sky_el),
+                float(seed_sky_el), **monitor_options(self.telescope_id)
             )
         if not sun_safe:
             with self._lock:
@@ -1961,12 +1961,9 @@ class CalibrationSession:
         ``landing_cum_az`` is the cumulative encoder az the mount should
         reach.
 
-        The calibrate-motion session's streaming controller anchors at
-        start: it commands ``eff_ref = provider_target + offset``, with
-        ``offset = encoder_at_start - provider_target_at_start`` (plus any
-        biases). Its last tick reports ``err = eff_ref - cur``, so
-        ``offset = cur + err - provider_target``. Setting the provider to
-        ``encoder_target - offset`` lands the mount on ``encoder_target``.
+        Use the controller's immutable encoder-minus-provider anchor.
+        A live provider target can already include a nudge or jog since
+        the last tick, so it cannot be combined with that tick's error.
         Azimuth is taken the short way from the current cumulative
         encoder az.
 
@@ -1977,20 +1974,11 @@ class CalibrationSession:
         while True:
             try:
                 st = motion.status()
-                fields = (
-                    st.cur_cum_az_deg,
-                    st.cur_el_deg,
-                    st.err_az_deg,
-                    st.err_el_deg,
-                    st.target_az_deg,
-                    st.target_el_deg,
-                )
+                fields = (st.cur_cum_az_deg, st.anchor_az_deg, st.anchor_el_deg)
                 if all(v is not None for v in fields):
                     vals = [float(v) for v in fields]
                     if all(math.isfinite(v) for v in vals):
-                        cur_az, cur_el, err_az, err_el, tgt_az, tgt_el = vals
-                        off_az = (cur_az + err_az) - tgt_az
-                        off_el = (cur_el + err_el) - tgt_el
+                        cur_az, off_az, off_el = vals
                         pred_cum = cur_az + _wrap_pm180(float(pred_az_wrapped) - cur_az)
                         return (
                             pred_cum - off_az,

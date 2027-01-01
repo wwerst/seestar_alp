@@ -702,11 +702,19 @@ class NighttimeCalibrationManager:
         return session
 
     def stop(self, telescope_id: int) -> NighttimeStatus | None:
-        s = self.get(telescope_id)
-        if s is None:
-            return None
-        s.stop()
-        return s.status()
+        from device._scope_start_lock import get_scope_start_lock
+
+        # Serialize cancellation with delegation. A runner must never
+        # advance to another candidate after its parent has stopped.
+        with get_scope_start_lock(telescope_id):
+            s = self.get(telescope_id)
+            if s is None:
+                return None
+            runner = get_nighttime_auto_manager().get(telescope_id)
+            if runner is not None and runner.session is s:
+                runner.stop()
+            s.stop()
+            return s.status()
 
     def status(self, telescope_id: int) -> NighttimeStatus | None:
         s = self.get(telescope_id)
@@ -1282,7 +1290,11 @@ class NighttimeAutoManager:
         return r is not None and r.is_alive()
 
     def start(
-        self, telescope_id: int, runner: NighttimeAutoRunner
+        self,
+        telescope_id: int,
+        runner: NighttimeAutoRunner,
+        *,
+        motion_id: str | None = None,
     ) -> NighttimeAutoRunner:
         tid = int(telescope_id)
         # The auto-runner drives the mount (slews between waypoints), so it
@@ -1297,7 +1309,36 @@ class NighttimeAutoManager:
         )
 
         with get_scope_start_lock(tid):
-            raise_if_scope_busy(tid, "a nighttime auto-run", check_nighttime_auto=False)
+            # Only the active session registered on this scope can delegate.
+            # A stale reference from before GPS/target selection cannot
+            # bypass a replacement session's ownership.
+            owner = get_nighttime_manager().get(tid)
+            parent = getattr(runner, "session", None)
+            if parent is not None and (parent is not owner or not parent.is_active()):
+                raise RuntimeError(
+                    f"telescope {tid} has no matching active nighttime session"
+                )
+            handoff = parent is not None and motion_id is not None
+            raise_if_scope_busy(
+                tid,
+                "a nighttime auto-run",
+                check_nighttime_auto=False,
+                check_nighttime_interactive=parent is None,
+                check_calibrate_motion=not handoff,
+            )
+            if handoff:
+                # The page normally has a manual streaming controller. Stop
+                # only that same session and await a successful motor stop
+                # before allowing the runner's first scope_goto.
+                from device.calibrate_motion import get_calibrate_motion_manager
+
+                motion = get_calibrate_motion_manager().get(tid)
+                if motion is not None and motion.is_alive():
+                    if motion.status().jog_id != motion_id:
+                        raise RuntimeError("calibrate-motion session changed")
+                    motion.stop(timeout=5.0)
+                    if motion.is_alive() or motion.status().phase != "done":
+                        raise RuntimeError("calibrate-motion did not stop cleanly")
             with self._lock:
                 existing = self._runners.get(tid)
                 if existing is not None and existing.is_alive():
