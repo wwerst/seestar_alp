@@ -337,3 +337,40 @@ def test_observer_uses_runtime_site_without_cross_mount_leak(scopes, monkeypatch
     assert observer_site(1).alt_m == pytest.approx(234)
     assert observer_site(2).lat_deg == 46
     assert observer_site(2).alt_m == 456
+
+
+def test_managed_manual_jog_checks_travel_at_night(scopes, monkeypatch):
+    dev = _device()
+    dev._motion.require_monitor = True
+    monkeypatch.setattr(ss, "compute_sun_altaz", lambda **kw: (100, -20))
+    sent = []
+
+    def send(payload):
+        if payload["method"] == "scope_get_horiz_coord":
+            return {"result": [84, 0]}
+        sent.append(payload)
+        return {"result": 0}
+
+    dev.send_message_param_sync = send
+    assert not dev.move_scope(90, 600, 3)
+    assert not sent
+    assert dev.move_scope(270, 600, 3)
+
+
+def test_manual_jog_checks_actual_encoder_azimuth_after_homing(scopes, monkeypatch):
+    dev = _device()
+    dev._motion.require_monitor = True
+    monkeypatch.setattr(
+        live_tracker,
+        "load_session_mount_frame",
+        lambda *args, **kwargs: MountFrame.from_identity_enu(),
+    )
+    tracker = CumulativeAzTracker()
+    tracker.reset(cum_az_deg=80, wrapped_az_deg=0)
+    monkeypatch.setattr(CumulativeAzTracker, "for_telescope", lambda *a, **k: tracker)
+    dev.send_message_param_sync = (
+        lambda msg: {"result": [30, 0]}
+        if msg["method"] == "scope_get_horiz_coord"
+        else {"result": 0}
+    )
+    assert not dev.move_scope(0, 100, 1)

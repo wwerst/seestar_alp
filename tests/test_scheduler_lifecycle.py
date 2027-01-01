@@ -311,3 +311,55 @@ def test_abort_invalidates_preflight_and_blocks_admission_until_stop_ack(
         release.set()
         stop.join(timeout=2)
     assert scope.goto_target(_GOTO)
+
+
+@pytest.mark.parametrize("active", [True, False, None])
+def test_unconfirmed_stack_start_is_never_replayed(scope, monkeypatch, active):
+    calls = []
+
+    def send(msg):
+        calls.append(msg["method"])
+        if msg["method"] == "get_view_state":
+            if active is None:
+                return None
+            return {
+                "result": {
+                    "View": {"state": "working" if active else "idle", "stage": "Stack"}
+                }
+            }
+        return {"result": "Error: Exceeded allotted wait time for result"}
+
+    monkeypatch.setattr(scope, "send_message_param_sync", send)
+    assert scope.start_stack({"restart": True}) is (active is True)
+    assert scope.schedule["is_stacking"] is (active is True)
+    assert calls.count("iscope_start_stack") == 1
+    assert scope._stack_uncertain is (active is None)
+
+
+def test_failed_pause_keeps_cleanup_obligation_and_blocks_next_panel(
+    scope, capture, monkeypatch
+):
+    stops = []
+
+    def send(msg):
+        if msg["method"] == "iscope_start_stack":
+            return {"result": 0}
+        if msg["method"] == "iscope_stop_view":
+            stops.append(1)
+        return None
+
+    def pause(_dt):
+        assert scope.pause_scheduler({})["unconfirmed"]
+        assert scope.schedule["is_stacking"]
+        assert not scope.schedule["is_stacking_paused"]
+        scope.skip_scheduler_cur_item({})
+
+    monkeypatch.setattr(scope, "send_message_param_sync", send)
+    monkeypatch.setattr("device.seestar_device.time.sleep", pause)
+    assert not scope._capture_panel({"restart": True}, 1, 1)
+    assert len(stops) == 2
+    assert scope.schedule["state"] == "stopped" and scope._stack_uncertain
+    assert scope.start_scheduler({})["code"] != 0
+    monkeypatch.setattr(scope, "send_message_param_sync", lambda msg: {"result": 0})
+    scope.stop_stack()
+    assert not scope.schedule["is_stacking"] and not scope._stack_uncertain

@@ -173,6 +173,41 @@ def get_seestar_logcollector(device_num: int):
 #         resp.stream = cur_dev.get_frame()
 
 
+def _dispatch_method(dev, params, *, asynchronous=False, operation=None):
+    """Apply identical motion ownership on both sides of an HTTP round trip."""
+    from device.motion_authority import motion_kind
+
+    kind = motion_kind(params)
+    if operation is not None:
+        if asynchronous or not getattr(dev, "_motion", None):
+            raise RuntimeError("Invalid motion session transport")
+        with dev._motion.operation(operation, stop=kind == "stop"):
+            return dev.send_message_param_sync(params)
+    if kind in ("jog", "stop"):
+        # Legacy jog RPCs (including the federated joystick) must use the
+        # receiving device's calibrated preflight and checked release.
+        fields = params["params"]
+        if isinstance(fields, list):
+            fields = fields[0]
+        result = dev.move_scope(
+            fields.get("angle", 0), fields["speed"], fields.get("dur_sec", 3)
+        )
+        accepted = (
+            bool(result) and all(v is True for v in result.values())
+            if isinstance(result, dict)
+            else result is True
+        )
+        if not accepted:
+            return {"error": "Device refused motion or did not confirm it"}
+        return "async request sent." if asynchronous else {"result": 0}
+    if not asynchronous:
+        return dev.send_message_param_sync(params)
+    result = dev.send_message_param(params)
+    if result is False or result == -1:
+        return {"error": "Writer did not confirm the request", "unconfirmed": True}
+    return "async request sent."
+
+
 @before(PreProcessRequest(maxdev))
 class action:
     def on_put(self, req: Request, resp: Response, devnum: int):
@@ -193,6 +228,19 @@ class action:
             result = ""
 
             params = json.loads(parameters)
+            operation = None
+            if action_name in ("method_sync", "method_async", "end_motion"):
+                operation = params.pop("motion_session", None)
+            if action_name in ("begin_motion", "end_motion"):
+                if not devnum:
+                    raise ValueError("Motion sessions require a single device")
+                if action_name == "begin_motion":
+                    result = cur_dev.begin_motion()
+                else:
+                    result = cur_dev._motion.release(operation)
+                resp.text = MethodResponse(req, value=result).json
+                return
+            parameters = json.dumps(params) if operation is not None else parameters
             log_debug = False
             if action_name == "method_sync" and params["method"] in [
                 "scope_get_equ_coord",
@@ -223,15 +271,17 @@ class action:
                 result = cur_dev.play_sound(params["id"])
                 resp.text = MethodResponse(req, value=result).json
             elif action_name == "method_sync":
-                result = cur_dev.send_message_param_sync(params)
+                result = _dispatch_method(cur_dev, params, operation=operation)
                 if params["method"] == "pi_shutdown":
                     print("Seestar has been shut down")
                     # we will leave the threads running in case user leaves app running
                     # end_seestar_device(devnum)
                 resp.text = MethodResponse(req, value=result).json
             elif action_name == "method_async":
-                result = cur_dev.send_message_param(params)
-                resp.text = MethodResponse(req, value="async request sent.").json
+                result = _dispatch_method(
+                    cur_dev, params, asynchronous=True, operation=operation
+                )
+                resp.text = MethodResponse(req, value=result).json
             elif action_name == "start_solve_sync":
                 # Fire the firmware's onboard plate solver and block
                 # until the PlateSolve completion event lands.
@@ -398,7 +448,7 @@ class action:
                 req,
                 DevDriverException(0x500, "\n".join(str(a) for a in ex.args), ex),
             ).json
-            cur_dev.logger.warn(f"Error making request: {ex}")
+            cur_dev.logger.warning(f"Error making request: {ex}")
 
 
 @before(PreProcessRequest(maxdev))

@@ -46,6 +46,8 @@ class DummyLogger:
     def warn(self, *args, **kwargs):
         return None
 
+    warning = warn
+
     def error(self, *args, **kwargs):
         return None
 

@@ -20,6 +20,7 @@ class AlpacaClient:
         self.device = int(device)
         self.base = f"http://{host}:{port}/api/v1/telescope/{device}"
         self._txn = 1000
+        self._operation = None
 
     def _txn_next(self) -> int:
         self._txn += 1
@@ -40,6 +41,8 @@ class AlpacaClient:
         payload = {"method": method}
         if params is not None:
             payload["params"] = params
+        if self._operation is not None:
+            payload["motion_session"] = self._operation
         resp = self.action("method_sync", payload)
         # Alpaca wraps the RPC payload under "Value"
         return resp.get("Value")

@@ -48,6 +48,7 @@ class _GotoCommand:
 
     event: str
     terminal: str | None = None
+    operation: str | None = None
     cancelled: bool = False
 
 
@@ -188,6 +189,7 @@ class Seestar:
         # waits. Lock order: _admission_lock before event_state_lock.
         self._scheduler_cancelled = threading.Event()
         self._exposure: Exposure | None = None
+        self._stack_uncertain = False
         self._goto: _GotoCommand | None = None
         self._goto_waiter = threading.local()
         self._goto_stops = 0
@@ -706,6 +708,8 @@ class Seestar:
                                 sock.sendall(
                                     payload.encode()
                                 )  # TODO: would utf-8 or unicode_escaped help here
+                                if kind == "jog":
+                                    self._motion.note_jog(message)
                                 return True
                             except OSError as e:
                                 # Retire the socket before releasing the lock, so
@@ -1274,10 +1278,7 @@ class Seestar:
         data = self.transform_message_for_verify(data)
         cur_cmdid, sent = self._send_json(data)
         if sent is False:
-            from device.motion_authority import motion_kind
-
-            if motion_kind(data):
-                return -1
+            return -1
         return cur_cmdid
 
     def should_inject_verify(self) -> bool:
@@ -1369,6 +1370,8 @@ class Seestar:
                         f"Failed to wait for message response.  {elapsed} seconds. {cur_cmdid=} {data=}"
                     )
                     data["result"] = "Error: Exceeded allotted wait time for result"
+                    data["unconfirmed"] = True
+                    data["error"] = data["result"]
                     self._note_sync_timeout()
                     return data
                 else:
@@ -1390,7 +1393,13 @@ class Seestar:
         self._record_rtt(time.time() - start)
         self.logger.debug(f"response is {self.response_dict[cur_cmdid]}")
         self._note_sync_reply()
-        return self.response_dict[cur_cmdid]
+        reply = self.response_dict[cur_cmdid]
+        if data.get("method") == "scope_speed_move" and motion_reply_ok(reply):
+            from device.motion_authority import motion_kind
+
+            if motion_kind(data) == "stop":
+                self._motion.stopped()
+        return reply
 
     def _record_rtt(self, latency_s: float) -> None:
         """Record one synchronous-RPC round-trip latency (seconds).
@@ -1864,19 +1873,35 @@ class Seestar:
             data["params"]["mosaic"] = params["mosaic"]
         return send(data, "AutoGoto")
 
+    def begin_motion(self):
+        with self._admission_lock:
+            if self.is_goto() or self._scheduler_thread_alive():
+                raise RuntimeError("Mount is busy")
+            return self._motion.claim()
+
     def _send_goto(self, data, event):
         with self._admission_lock:
             if self.is_goto():
                 self.logger.info("Failed to goto target: mount is in goto routine.")
                 return False
             command = _GotoCommand(event)
+            if not self._motion.owns_operation():
+                try:
+                    command.operation = self._motion.claim()
+                except RuntimeError:
+                    self.logger.warning("Goto refused: mount busy or preempted")
+                    return False
             with self.event_state_lock:
                 self._goto = command
                 self.event_state[event] = {"Event": event, "state": "start"}
             self._goto_waiter.command = command
 
         try:
-            reply = self.send_message_param_sync(data)
+            if command.operation:
+                with self._motion.operation(command.operation):
+                    reply = self.send_message_param_sync(data)
+            else:
+                reply = self.send_message_param_sync(data)
         except Exception as exc:
             self.logger.warning("No goto acknowledgement: %s", exc)
             reply = None
@@ -1942,7 +1967,7 @@ class Seestar:
         return safe
 
     # {"method":"scope_goto","params":{"ra":1.2345,"dec":75.0}}
-    def _slew_to_ra_dec(self, params):
+    def _slew_to_ra_dec(self, params, *, timeout_s=600):
         in_ra = params[0]
         in_dec = params[1]
         self.logger.info(f"slew to {in_ra}, {in_dec}")
@@ -1957,7 +1982,11 @@ class Seestar:
             "params": {"ra": in_ra, "dec": in_dec},
         }
         # A raw scope_goto emits ScopeGoto, without an AutoGoto plate solve.
-        return send(data, "ScopeGoto") and self.wait_end_op("goto_target")
+        if not send(data, "ScopeGoto"):
+            return False
+        if timeout_s == 600:
+            return self.wait_end_op("goto_target")
+        return self.wait_end_op("goto_target", timeout_s=timeout_s)
 
     def sync_target(self, params):
         if self.schedule["state"] != "stopped" and self.schedule["state"] != "complete":
@@ -2024,40 +2053,69 @@ class Seestar:
         from device import sun_safety as ss
         from device.live_tracker import load_session_mount_frame
 
-        if not Config.sun_avoidance_enabled:
-            return True
+        from device.plant_limits import AzimuthLimits, CumulativeAzTracker
+
         try:
-            site = ss.scope_site(self.device_num, self.site_altaz_frame)
-            if ss._location_is_unset(site.lat_deg, site.lon_deg):
-                return False
+            # Standalone drivers may have no mount inventory. The service
+            # always requires the active device's own verified limits.
+            managed = self._motion.require_monitor
+            if not managed and not Config.sun_avoidance_enabled:
+                return True
             read = ss.make_scope_altaz_reader(
                 lambda method: self.send_message_param_sync({"method": method})
             )
+            before_read = time.monotonic()
             point = read()
             if point is None:
                 return False
-            options = ss.sun_options(site)
-            sun_az, sun_alt = ss.compute_sun_altaz(
-                lat_deg=site.lat_deg, lon_deg=site.lon_deg
-            )
-            if not math.isfinite(sun_az) or not -90 <= sun_alt <= 90:
-                return False
-            if sun_alt < options["alt_threshold_deg"]:
-                return True
-            frame = load_session_mount_frame(self.device_num, required=True)
-            points = (
-                [point]
-                if angle is None or speed is None
-                else ss.jog_path_points(
-                    *point, angle, speed, 3 if dur is None else dur, step_deg=0.25
+            az, el = point
+            limits = None
+            if managed:
+                limits = AzimuthLimits.for_telescope(self.device_num)
+                if limits is None:
+                    raise ValueError("Missing travel limits")
+                tracker = CumulativeAzTracker.for_telescope(
+                    self.device_num, az, limits=limits
                 )
+                limits = tracker.effective_limits(limits)
+                az = tracker.cum_az_deg
+            options = frame = None
+            if Config.sun_avoidance_enabled:
+                site = ss.scope_site(self.device_num, self.site_altaz_frame)
+                if ss._location_is_unset(site.lat_deg, site.lon_deg):
+                    return False
+                sun_az, sun_alt = ss.compute_sun_altaz(
+                    lat_deg=site.lat_deg, lon_deg=site.lon_deg
+                )
+                if not math.isfinite(sun_az) or not -90 <= sun_alt <= 90:
+                    return False
+                # Include twilight that may start before the jog expires.
+                if sun_alt >= Config.sun_avoidance_alt_threshold_deg - 0.1:
+                    frame = load_session_mount_frame(self.device_num, required=True)
+                    if frame is None:
+                        return False
+                    options = ss.sun_options(site)
+            if angle is None or speed is None:
+                return (
+                    options is None
+                    or ss.is_sun_safe(*ss.rotate_pointing(frame, *point), **options)[0]
+                )
+            reason, message = ss.check_command_path(
+                az,
+                el,
+                angle,
+                speed,
+                3 if dur is None else dur,
+                frame=frame,
+                options=options,
+                limits=limits,
+                encoder_az=point[0],
+                age_s=time.monotonic() - before_read,
+                previous_rate=self._motion.jog_rate(),
             )
-            safe, reason = ss.path_is_sun_safe(
-                (ss.rotate_pointing(frame, *p) for p in points), **options
-            )
-            if not safe:
-                self.logger.warning("move_scope refused: %s", reason)
-            return safe
+            if reason:
+                self.logger.warning("move_scope refused: %s", message)
+            return reason is None
         except Exception as exc:
             self.logger.warning(
                 "move_scope refused: jog path sun check failed: %s", exc
@@ -2074,6 +2132,10 @@ class Seestar:
             in_speed,
             in_dur,
         )
+        if in_speed != 0 and not (
+            0 < in_speed <= 1440 and 0 <= in_angle <= 360 and 0 < in_dur <= 10
+        ):
+            return False
         send = self._motion.bind(self.send_message_param_sync)
         if in_speed != 0 and self.is_goto():
             self.logger.warning("Failed to move scope: mount is in goto routine.")
@@ -2122,7 +2184,10 @@ class Seestar:
         }
         if in_speed == 0:
             self._motion.preempt()
-        return motion_reply_ok(send(data))
+        ok = motion_reply_ok(send(data))
+        if in_speed == 0 and ok:
+            self._motion.stopped()
+        return ok
 
     def _start_auto_focus(self):
         self.logger.info("start auto focus...")
@@ -2194,14 +2259,33 @@ class Seestar:
             self.logger.warning("Create dark frame data failed.")
         return result
 
+    def _read_stack_state(self):
+        """Fresh firmware state after a missing reply. Never use cached View."""
+        reply = self.send_message_param_sync({"method": "get_view_state"})
+        result = reply.get("result") if isinstance(reply, dict) else None
+        view = result.get("View") if isinstance(result, dict) else None
+        if not isinstance(view, dict):
+            return None
+        state = view.get("state")
+        if state in ("idle", "complete", "stopped", "cancel", "fail"):
+            return False
+        if state == "working" and view.get("stage"):
+            return view["stage"] == "Stack"
+        return None
+
     def stop_stack(self):
         self.logger.info("%s: stop stacking...", self.device_name)
-        data: MessageParams = {
-            "method": "iscope_stop_view",
-            "params": {"stage": "Stack"},
-        }
+        self._stack_uncertain = True
+        result = self.send_message_param_sync(
+            {"method": "iscope_stop_view", "params": {"stage": "Stack"}}
+        )
+        if not motion_reply_ok(result):
+            if self._read_stack_state() is not False:
+                return {"error": "Stack stop unconfirmed", "unconfirmed": True}
+            result = {"result": 0, "reconciled": True}
         self.schedule["is_stacking"] = False
-        return self.send_message_param_sync(data)
+        self._stack_uncertain = False
+        return result
 
     def play_sound(self, in_sound_id: int):
         self.logger.info("%s: playing sound...", self.device_name)
@@ -2302,23 +2386,38 @@ class Seestar:
             self.send_message_param_sync(
                 {"method": "set_stack_type", "params": {"type": stack_type}}
             )
-        result = self.send_message_param_sync(
-            {"method": "iscope_start_stack", "params": {"restart": params["restart"]}}
-        )
-        if "error" in result:
-            # try again:
-            self.logger.warning("Failed to start stack. Trying again...")
-            time.sleep(2)
+        for attempt in range(2):
+            self._stack_uncertain = True
             result = self.send_message_param_sync(
                 {
                     "method": "iscope_start_stack",
                     "params": {"restart": params["restart"]},
                 }
             )
-            if "error" in result:
+            if motion_reply_ok(result):
+                break
+            # Retry explicit refusals only. A lost reply might be a successful
+            # restart, and blindly repeating it discards the current exposure.
+            rejected = (
+                isinstance(result, dict)
+                and not result.get("unconfirmed")
+                and (result.get("error") is not None or result.get("code", 0) != 0)
+            )
+            if not rejected:
+                active = self._read_stack_state()
+                if active is True:
+                    break
+                if active is None:
+                    self.stop_stack()
+                else:
+                    self._stack_uncertain = False
+                return False
+            self._stack_uncertain = False
+            if attempt:
                 self.logger.error("Failed to start stack: %s", result)
                 return False
-        self.logger.info(result)
+            time.sleep(2)
+        self._stack_uncertain = False
         self.schedule["is_stacking"] = True
         if "gain" in params:
             stack_gain = params["gain"]
@@ -2645,10 +2744,14 @@ class Seestar:
                 )
             if exposure:
                 exposure.transition_done.clear()
-                exposure.pause()
-            self.schedule["is_stacking_paused"] = True
         try:
-            return self.stop_stack()
+            result = self.stop_stack()
+            if motion_reply_ok(result):
+                with self._admission_lock:
+                    if exposure:
+                        exposure.pause()
+                    self.schedule["is_stacking_paused"] = True
+            return result
         finally:
             if exposure:
                 exposure.transition_done.set()
@@ -2728,7 +2831,7 @@ class Seestar:
                         max(0, item_remaining - seconds + remaining)
                     )
                     if remaining <= 0:
-                        return True
+                        break
                 threading.current_thread().last_run = datetime.now()
                 time.sleep(min(1.0, remaining))
         finally:
@@ -2739,12 +2842,17 @@ class Seestar:
             if started:
                 exposure.transition_done.wait()
             try:
-                if self.schedule["is_stacking"]:
+                if self.schedule["is_stacking"] or self._stack_uncertain:
                     self.stop_stack()
             finally:
                 with self._admission_lock:
-                    self.schedule.update(is_stacking=False, is_stacking_paused=False)
+                    if self._stack_uncertain:
+                        self._scheduler_cancelled.set()
+                        self.schedule["state"] = "stopped"
+                        item["action"] = "Stack stop unconfirmed. Check the device."
+                    self.schedule["is_stacking_paused"] = False
                     self._exposure = None
+        return not self._stack_uncertain
 
     def action_set_dew_heater(self, params):
         response = self.send_message_param_sync(
@@ -3772,6 +3880,10 @@ class Seestar:
 
     def _launch_scheduler(self, schedule, item_number, target):
         """Publish a cancellable run under _admission_lock before dispatch."""
+        if self._stack_uncertain:
+            return self.json_result(
+                "start_scheduler", -1, "Confirm stack stop before restarting."
+            )
         schedule.update(
             state="starting",
             item_number=item_number,
@@ -3781,9 +3893,22 @@ class Seestar:
             is_stacking_paused=False,
         )
         cancelled = threading.Event()
-        worker = threading.Thread(
-            target=self._motion.bind(lambda: self._run_schedule(cancelled, target))
-        )
+        try:
+            operation = self.begin_motion()
+        except RuntimeError as exc:
+            return self.json_result("start_scheduler", -1, str(exc))
+
+        def run():
+            try:
+                with self._motion.operation(operation):
+                    self._run_schedule(cancelled, target)
+            except RuntimeError:
+                if not cancelled.is_set():
+                    raise
+            finally:
+                self._motion.release(operation)
+
+        worker = threading.Thread(target=run)
         worker.daemon = True
         worker.name = f"SchedulerThread:{self.device_name}"
         previous = self.schedule
@@ -3793,6 +3918,7 @@ class Seestar:
         try:
             worker.start()
         except RuntimeError as exc:
+            self._motion.release(operation)
             cancelled.set()
             self.schedule = previous
             self.scheduler_thread = None
@@ -4051,8 +4177,8 @@ class Seestar:
         finally:
             with self._admission_lock:
                 self.schedule["state"] = "stopped"
-                if stop_stack:
-                    self.schedule["is_stacking"] = False
+        if self._stack_uncertain:
+            return self.json_result("stop_scheduler", -1, "Stack stop unconfirmed.")
         return self.json_result("stop_scheduler", 0, "Scheduler stopped successfully.")
 
     def _record_event(self, name, data):
@@ -4066,6 +4192,8 @@ class Seestar:
                 and data.get("state") in ("complete", "fail", "cancel", "stopped")
             ):
                 command.terminal = data["state"]
+                if command.operation:
+                    self._motion.release(command.operation)
 
     def mark_op_state(self, in_op_name, state="stopped"):
         self._record_event(in_op_name, {"Event": in_op_name, "state": state})
