@@ -346,22 +346,57 @@ class action:
                 except horizon.SiteLocationUnknown as e:
                     result = f"check_target_visibility: {e}"
                     resp.text = MethodResponse(req, ValueNotSetException(result)).json
+            elif action_name == "target_visibility_window":
+                try:
+                    result = horizon.target_window(params)
+                    resp.text = MethodResponse(req, value=result).json
+                except horizon.InvalidTarget as e:
+                    result = f"target_visibility_window: {e}"
+                    resp.text = MethodResponse(req, InvalidValueException(result)).json
+                except horizon.SiteLocationUnknown as e:
+                    result = f"target_visibility_window: {e}"
+                    resp.text = MethodResponse(req, ValueNotSetException(result)).json
+            elif action_name == "get_night_events":
+                try:
+                    result = horizon.night_events()
+                    resp.text = MethodResponse(req, value=result).json
+                except horizon.SiteLocationUnknown as e:
+                    result = f"get_night_events: {e}"
+                    resp.text = MethodResponse(req, ValueNotSetException(result)).json
+            else:
+                # Unknown/misspelled action: ASCOM expects ActionNotImplemented,
+                # not an empty 200 body with no Alpaca JSON for the client.
+                result = f"Action '{action_name}' is not implemented."
+                resp.text = MethodResponse(
+                    req, ActionNotImplementedException(result)
+                ).json
+
             if log_debug:
                 cur_dev.logger.debug(f"response: {result}")
             else:
                 cur_dev.logger.info(f"response: {result}")
 
-            if hasattr(cur_dev, "event_callbacks"):
+            # Post-success event-callback dispatch must NOT clobber the response
+            # already built above: a raising callback (or a non-dict `params`
+            # expanded via **params) previously turned a real success into a
+            # DriverException. Guard the payload type and isolate each callback.
+            if hasattr(cur_dev, "event_callbacks") and isinstance(params, dict):
                 event_name = f"action_{action_name}"
                 for cb in cur_dev.event_callbacks:
-                    if (
-                        event_name in cb.fireOnEvents()
-                        or "action_*" in cb.fireOnEvents()
-                    ):
-                        cb.eventFired(cur_dev, {"Event": event_name, **params})
+                    try:
+                        if (
+                            event_name in cb.fireOnEvents()
+                            or "action_*" in cb.fireOnEvents()
+                        ):
+                            cb.eventFired(cur_dev, {"Event": event_name, **params})
+                    except Exception as cb_ex:
+                        cur_dev.logger.warn(
+                            f"event callback {cb} failed for {event_name}: {cb_ex}"
+                        )
         except Exception as ex:
             resp.text = MethodResponse(
-                req, DevDriverException(0x500, "\n".join(ex.args), ex)
+                req,
+                DevDriverException(0x500, "\n".join(str(a) for a in ex.args), ex),
             ).json
             cur_dev.logger.warn(f"Error making request: {ex}")
 
@@ -397,7 +432,15 @@ class connected:
             if conn:
                 seestar_dev[devnum].start_watch_thread()
             else:
-                seestar_dev[devnum].end_watch_thread()
+                # The underlying Seestar connection is a single shared resource
+                # owned by the app lifecycle (started at app.py startup, torn
+                # down at app shutdown). It is used concurrently by the web UI,
+                # the scheduler, and every other ASCOM client. Honouring one
+                # client's Connected=false by calling end_watch_thread() would
+                # disconnect the device for *everyone* (ConformU/NINA routinely
+                # toggle Connected during a session). Treat a client disconnect
+                # as a logical no-op instead of a physical teardown.
+                pass
             resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
@@ -1318,9 +1361,15 @@ class siderealtime:
             ).json
             return
         try:
-            # ----------------------
-            val = DriveRates.driveSidereal
-            # ----------------------
+            # Local Apparent Sidereal Time in hours at the site longitude.
+            # Previously returned DriveRates.driveSidereal (enum == 0), so
+            # SiderealTime was always 0 and clients computing hour angle broke.
+            from astropy.time import Time
+            import astropy.units as u
+
+            lon = seestar_dev[devnum].site_longitude or 0.0
+            lst = Time.now().sidereal_time("apparent", longitude=lon * u.deg)
+            val = float(lst.hour)
             resp.text = PropertyResponse(val, req).json
         except Exception as ex:
             resp.text = PropertyResponse(
@@ -1772,10 +1821,9 @@ class trackingrates:
             ).json
             return
         try:
-            # ----------------------
-            # val = {0}
-            val = 0  # above caused error, this works
-            # ----------------------
+            # ASCOM TrackingRates must be an ARRAY of supported DriveRates, not
+            # a bare int. The Seestar tracks at the sidereal rate only.
+            val = [DriveRates.driveSidereal]
             resp.text = PropertyResponse(val, req).json
         except Exception as ex:
             resp.text = PropertyResponse(
@@ -1981,20 +2029,16 @@ class moveaxis:
         angle = MOVE_AXIS_ANGLE[axis] + (180 if rate < 0 else 0)
         try:
             # -----------------------------
-            # move_scope enforces the sun-avoidance pre-flight + emergency
-            # lockout and returns False when it refuses the jog. Surface that
-            # as an ASCOM InvalidOperationException instead of a silent no-op.
-            if seestar_dev[devnum].move_scope(angle, abs(rate)) is False:
+            if seestar_dev[devnum].move_scope(angle, abs(rate)):
+                resp.text = MethodResponse(req).json
+            else:
                 resp.text = MethodResponse(
                     req,
                     InvalidOperationException(
-                        "MoveAxis refused: sun-avoidance pre-flight or "
-                        "emergency lockout active (or the mount is slewing)."
+                        "MoveAxis refused: sun-avoidance pre-flight, emergency lockout or mount busy."
                     ),
                 ).json
-                return
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req, DevDriverException(0x500, "Telescope.Moveaxis failed", ex)
@@ -2214,30 +2258,23 @@ class slewtocoordinates:
         ### RANGE CHECK AS NEEDED ###       # Raise Alpaca InvalidValueException with details!
         try:
             # -----------------------------
-            # goto_target returns False when it refuses the slew (sun-avoidance
-            # pre-flight, a goto already running) or the firmware rejects it.
-            # Report that instead of telling the client the slew started.
-            if (
-                seestar_dev[devnum].goto_target(
-                    {
-                        "ra": rightascension,
-                        "dec": declination,
-                        "is_j2000": False,
-                        "target_name": "unknown",
-                    }
-                )
-                is False
+            if seestar_dev[devnum].goto_target(
+                {
+                    "ra": rightascension,
+                    "dec": declination,
+                    "is_j2000": False,
+                    "target_name": "unknown",
+                }
             ):
+                resp.text = MethodResponse(req).json
+            else:
                 resp.text = MethodResponse(
                     req,
                     InvalidOperationException(
-                        "Slew refused: sun-avoidance pre-flight, a goto already "
-                        "in progress, or the mount rejected the command."
+                        "SlewToCoordinates refused: sun-avoidance pre-flight, mount busy or device rejection."
                     ),
                 ).json
-                return
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req, DevDriverException(0x500, "Telescope.Slewtocoordinates failed", ex)
@@ -2282,30 +2319,23 @@ class slewtocoordinatesasync:
         ### RANGE CHECK AS NEEDED ###       # Raise Alpaca InvalidValueException with details!
         try:
             # -----------------------------
-            # goto_target returns False when it refuses the slew (sun-avoidance
-            # pre-flight, a goto already running) or the firmware rejects it.
-            # Report that instead of telling the client the slew started.
-            if (
-                seestar_dev[devnum].goto_target(
-                    {
-                        "ra": rightascension,
-                        "dec": declination,
-                        "is_j2000": False,
-                        "target_name": "unknown",
-                    }
-                )
-                is False
+            if seestar_dev[devnum].goto_target(
+                {
+                    "ra": rightascension,
+                    "dec": declination,
+                    "is_j2000": False,
+                    "target_name": "unknown",
+                }
             ):
+                resp.text = MethodResponse(req).json
+            else:
                 resp.text = MethodResponse(
                     req,
                     InvalidOperationException(
-                        "Slew refused: sun-avoidance pre-flight, a goto already "
-                        "in progress, or the mount rejected the command."
+                        "SlewToCoordinatesAsync refused: sun-avoidance pre-flight, mount busy or device rejection."
                     ),
                 ).json
-                return
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req,
@@ -2325,30 +2355,23 @@ class slewtotarget:
             return
         try:
             # -----------------------------
-            # goto_target returns False when it refuses the slew (sun-avoidance
-            # pre-flight, a goto already running) or the firmware rejects it.
-            # Report that instead of telling the client the slew started.
-            if (
-                seestar_dev[devnum].goto_target(
-                    {
-                        "ra": seestar_dev[devnum].target_ra,
-                        "dec": seestar_dev[devnum].target_dec,
-                        "is_j2000": False,
-                        "target_name": "unknown",
-                    }
-                )
-                is False
+            if seestar_dev[devnum].goto_target(
+                {
+                    "ra": seestar_dev[devnum].target_ra,
+                    "dec": seestar_dev[devnum].target_dec,
+                    "is_j2000": False,
+                    "target_name": "unknown",
+                }
             ):
+                resp.text = MethodResponse(req).json
+            else:
                 resp.text = MethodResponse(
                     req,
                     InvalidOperationException(
-                        "Slew refused: sun-avoidance pre-flight, a goto already "
-                        "in progress, or the mount rejected the command."
+                        "SlewToTarget refused: sun-avoidance pre-flight, mount busy or device rejection."
                     ),
                 ).json
-                return
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req, DevDriverException(0x500, "Telescope.Slewtotarget failed", ex)
@@ -2365,30 +2388,23 @@ class slewtotargetasync:
             return
         try:
             # -----------------------------
-            # goto_target returns False when it refuses the slew (sun-avoidance
-            # pre-flight, a goto already running) or the firmware rejects it.
-            # Report that instead of telling the client the slew started.
-            if (
-                seestar_dev[devnum].goto_target(
-                    {
-                        "ra": seestar_dev[devnum].target_ra,
-                        "dec": seestar_dev[devnum].target_dec,
-                        "is_j2000": False,
-                        "target_name": "unknown",
-                    }
-                )
-                is False
+            if seestar_dev[devnum].goto_target(
+                {
+                    "ra": seestar_dev[devnum].target_ra,
+                    "dec": seestar_dev[devnum].target_dec,
+                    "is_j2000": False,
+                    "target_name": "unknown",
+                }
             ):
+                resp.text = MethodResponse(req).json
+            else:
                 resp.text = MethodResponse(
                     req,
                     InvalidOperationException(
-                        "Slew refused: sun-avoidance pre-flight, a goto already "
-                        "in progress, or the mount rejected the command."
+                        "SlewToTargetAsync refused: sun-avoidance pre-flight, mount busy or device rejection."
                     ),
                 ).json
-                return
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req, DevDriverException(0x500, "Telescope.Slewtotargetasync failed", ex)
@@ -2478,9 +2494,21 @@ class synctocoordinates:
         ### RANGE CHECK AS NEEDED ###       # Raise Alpaca InvalidValueException with details!
         try:
             # -----------------------------
-            seestar_dev[devnum].sync_target([rightascension, declination])
+            sync_result = seestar_dev[devnum].sync_target([rightascension, declination])
+            # sync_target returns a plain message string when the scheduler is
+            # active, or a result dict that may carry an "error" key.
+            if isinstance(sync_result, str) or (
+                isinstance(sync_result, dict) and "error" in sync_result
+            ):
+                resp.text = MethodResponse(
+                    req,
+                    InvalidOperationException(
+                        f"SyncToCoordinates failed: {sync_result}"
+                    ),
+                ).json
+            else:
+                resp.text = MethodResponse(req).json
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req, DevDriverException(0x500, "Telescope.Synctocoordinates failed", ex)

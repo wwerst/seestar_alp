@@ -490,3 +490,119 @@ def test_action_check_target_visibility_invalid_target(horizon_file, params, det
     number, message = _put_action_error("check_target_visibility", params)
     assert number == 0x401  # InvalidValue
     assert detail in message
+
+
+class _RaisingCallback:
+    def fireOnEvents(self):
+        return ["action_*"]
+
+    def eventFired(self, cur_dev, payload):
+        raise RuntimeError("callback boom")
+
+
+def test_action_unknown_action_returns_not_implemented():
+    # Regression: the if/elif action chain had no else, so an unknown action
+    # left resp.text unset and returned an empty 200 instead of ASCOM
+    # ActionNotImplemented.
+    set_shr_logger(logging.getLogger("test-telescope"))
+    device_exceptions.logger = DummyLogger()
+    telescope.seestar_dev.clear()
+    telescope.seestar_dev[1] = FakeDevice(connected=True)
+
+    req = DummyReq("totally_unknown_action", {})
+    resp = DummyResp()
+    telescope.action().on_put(req, resp, devnum=1)
+
+    assert resp.text  # non-empty body (was empty 200)
+    payload = json.loads(resp.text)
+    assert payload["ErrorNumber"] != 0
+
+
+def test_action_callback_failure_does_not_clobber_success():
+    # Regression: a raising event-callback ran inside the success try and
+    # overwrote the success response with a DriverException.
+    set_shr_logger(logging.getLogger("test-telescope"))
+    device_exceptions.logger = DummyLogger()
+    telescope.seestar_dev.clear()
+    fake = FakeDevice(connected=True)
+    fake.event_callbacks = [_RaisingCallback()]
+    telescope.seestar_dev[1] = fake
+
+    req = DummyReq("get_event_state", {"event_name": "scheduler"})
+    resp = DummyResp()
+    telescope.action().on_put(req, resp, devnum=1)
+
+    payload = json.loads(resp.text)
+    assert payload["ErrorNumber"] == 0  # success preserved
+
+
+def test_action_non_dict_params_skip_callbacks_without_error():
+    # Regression: Parameters that parse to a non-dict (a JSON list) crashed the
+    # callback dispatch via **params and masked the success as a 0x500 error.
+    set_shr_logger(logging.getLogger("test-telescope"))
+    device_exceptions.logger = DummyLogger()
+    telescope.seestar_dev.clear()
+    fake = FakeDevice(connected=True)
+    fake.event_callbacks = [_RaisingCallback()]
+    telescope.seestar_dev[1] = fake
+
+    req = DummyReq("get_event_state", [1, 2, 3])
+    resp = DummyResp()
+    telescope.action().on_put(req, resp, devnum=1)
+
+    payload = json.loads(resp.text)
+    assert payload["ErrorNumber"] == 0
+
+
+def test_action_target_visibility_window(horizon_file):
+    value = _put_action(
+        "target_visibility_window",
+        {"ra": "00:42:44", "dec": "+41:16:09", "is_j2000": True},
+    )
+    assert value["state"] in {"rises_and_sets", "up_now", "circumpolar", "never_up"}
+    assert value["uses_horizon_profile"] is True
+    assert value["min_altitude_floor"] == 0.0
+
+
+def test_action_target_visibility_window_without_location(horizon_file, monkeypatch):
+    from device.config import Config
+
+    monkeypatch.setattr(Config, "init_lat", 0)
+    monkeypatch.setattr(Config, "init_long", 0)
+    number, message = _put_action_error(
+        "target_visibility_window", {"ra": 0.7122, "dec": 41.269}
+    )
+    assert number == 0x402  # ValueNotSet
+    assert "site location not set" in message
+
+
+def test_action_target_visibility_window_invalid_target(horizon_file):
+    number, message = _put_action_error(
+        "target_visibility_window", {"ra": "north", "dec": "+41:16:09"}
+    )
+    assert number == 0x401  # InvalidValue
+    assert "unreadable" in message
+
+
+def test_action_get_night_events(horizon_file):
+    value = _put_action("get_night_events", {})
+    assert set(value) >= {
+        "astronomical",
+        "nautical",
+        "civil",
+        "moonrise",
+        "moonset",
+        "moon_illumination",
+        "moon_phase",
+    }
+    assert 0.0 <= value["moon_illumination"] <= 1.0
+
+
+def test_action_get_night_events_without_location(horizon_file, monkeypatch):
+    from device.config import Config
+
+    monkeypatch.setattr(Config, "init_lat", 0)
+    monkeypatch.setattr(Config, "init_long", 0)
+    number, message = _put_action_error("get_night_events", {})
+    assert number == 0x402  # ValueNotSet
+    assert "site location not set" in message

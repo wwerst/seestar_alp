@@ -59,3 +59,10 @@ emulator/sim/shared/*
 device/horizon.hrz
 device/horizon.horizon.json
 device/*.tmp
+
+# superpowers SDD scratch workspace
+.superpowers/
+
+# superpowers planning/spec docs are kept local, not checked in
+docs/superpowers/plans/
+docs/superpowers/specs/

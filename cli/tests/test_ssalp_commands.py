@@ -6,6 +6,7 @@ Each test verifies that the correct Alpaca action/method name is sent on the wir
 from __future__ import annotations
 
 import json
+import urllib.parse
 
 import pytest
 
@@ -156,6 +157,19 @@ class TestInfoMixinCoverage:
             httpx_mock, client.pi_set_time("2024-01-01T00:00:00Z"), "pi_set_time"
         )
 
+    async def test_pi_set_time_sends_date_component_object(self, client, httpx_mock):
+        # Regression: the firmware's pi_set_time expects a date-component
+        # object, not the raw ISO string (which is rejected, code 107).
+        _stub(httpx_mock)
+        await client.pi_set_time("2024-01-02T03:04:05Z")
+        body = _body(httpx_mock)
+        assert "Action=method_sync" in body
+        # object keys + parsed values must be on the wire ...
+        for token in ("year", "2024", "mon", "day", "hour", "sec", "time_zone", "UTC"):
+            assert token in body, token
+        # ... and the bare ISO string must NOT be the param payload.
+        assert "2024-01-02T03" not in body
+
 
 # ── SystemMixin ───────────────────────────────────────────────────────────
 
@@ -303,6 +317,25 @@ class TestMountMixinCoverage:
         body = _body(httpx_mock)
         assert "00%3A42%3A44" in body
         assert "is_j2000" in body
+
+    async def test_target_visibility_window(self, client, httpx_mock):
+        await _check_action(
+            httpx_mock,
+            client.target_visibility_window(
+                "00:42:44", "+41:16:09", is_j2000=False, min_altitude=15.0
+            ),
+            "target_visibility_window",
+        )
+        body = urllib.parse.unquote_plus(_body(httpx_mock))
+        assert '"ra": "00:42:44"' in body
+        assert '"dec": "+41:16:09"' in body
+        assert '"is_j2000": false' in body
+        assert '"min_altitude": 15.0' in body
+
+    async def test_get_night_events(self, client, httpx_mock):
+        await _check_action(httpx_mock, client.get_night_events(), "get_night_events")
+        body = urllib.parse.unquote_plus(_body(httpx_mock))
+        assert "Parameters={}" in body
 
     async def test_set_dither(self, client, httpx_mock):
         await _check_method(httpx_mock, client.set_dither(50, 10), "set_setting")
@@ -558,9 +591,15 @@ class TestScheduleMixinCoverage:
         )
 
     async def test_schedule_auto_focus(self, client, httpx_mock):
-        await _check_action(
-            httpx_mock, client.schedule_auto_focus(), "add_schedule_item"
-        )
+        _stub(httpx_mock)
+        await client.schedule_auto_focus(3)
+        body = _body(httpx_mock)
+        # The scheduler reads params["try_count"] (device/seestar_device.py);
+        # the legacy "ry_count" key is silently dropped and raises at run time.
+        # Keys appear URL-encoded and quoted, e.g. %22try_count%22. Match the
+        # quoted form so "ry_count" is not spuriously found inside "try_count".
+        assert "%22try_count%22" in body
+        assert "%22ry_count%22" not in body
 
     async def test_schedule_adjust_focus(self, client, httpx_mock):
         await _check_action(
@@ -579,6 +618,24 @@ class TestScheduleMixinCoverage:
         await _check_action(
             httpx_mock, client.start_mosaic("M42", 1.0, 2.0, 3600), "start_mosaic"
         )
+
+    async def test_start_mosaic_sends_panel_time_sec(self, client, httpx_mock):
+        # Regression: start_mosaic sent the raw session_time_sec (TOTAL), which
+        # the device consumed as per-panel time, so a multi-panel mosaic ran far
+        # longer than schedule_mosaic for the same arguments. It must convert to
+        # panel_time_sec = total / panels, matching schedule_mosaic.
+        import json
+        from urllib.parse import parse_qs
+
+        _stub(httpx_mock)
+        await client.start_mosaic(
+            "M42", 1.0, 2.0, session_time_sec=3600, ra_num=2, dec_num=2
+        )
+        form = parse_qs(httpx_mock.get_request().content.decode())
+        assert form["Action"] == ["start_mosaic"]
+        params = json.loads(form["Parameters"][0])
+        assert "session_time_sec" not in params
+        assert params["panel_time_sec"] == 900  # 3600 / (2 * 2)
 
     async def test_start_spectra(self, client, httpx_mock):
         await _check_action(

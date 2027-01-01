@@ -290,6 +290,47 @@ def test_schedule_create_and_add_item(seestar):
     assert "schedule_item_id" in seestar.schedule["list"][0]
 
 
+def test_replace_schedule_item_terminates_when_active_item_mid_list(seestar):
+    # Regression: replace_schedule_item's first loop lacked `index += 1`, so
+    # when the scheduler was "working" and the active item was not the first
+    # entry, the scan spun forever (100% CPU, hung worker thread). Build a
+    # 3-item schedule, mark the middle one active, replace the last, and assert
+    # the call completes and swaps the right item.
+    seestar.create_schedule({})
+    for t in (1, 2, 3):
+        seestar.add_schedule_item({"action": "wait_for", "params": {"timer_sec": t}})
+    ids = [it["schedule_item_id"] for it in seestar.schedule["list"]]
+
+    seestar.schedule["state"] = "working"
+    seestar.schedule["current_item_id"] = ids[1]  # active = middle item
+
+    result = seestar.replace_schedule_item(
+        {"item_id": ids[2], "action": "wait_for", "params": {"timer_sec": 99}}
+    )
+
+    assert len(result["list"]) == 3
+    assert result["list"][2]["params"]["timer_sec"] == 99
+
+
+def test_replace_schedule_item_refuses_already_executed_item(seestar):
+    # When the targeted item is before the active item it has already run and
+    # must not be replaced; the loop must still terminate.
+    seestar.create_schedule({})
+    for t in (1, 2, 3):
+        seestar.add_schedule_item({"action": "wait_for", "params": {"timer_sec": t}})
+    ids = [it["schedule_item_id"] for it in seestar.schedule["list"]]
+
+    seestar.schedule["state"] = "working"
+    seestar.schedule["current_item_id"] = ids[2]  # active = last item
+
+    result = seestar.replace_schedule_item(
+        {"item_id": ids[0], "action": "wait_for", "params": {"timer_sec": 99}}
+    )
+
+    # Unchanged: the first item already executed.
+    assert result["list"][0]["params"]["timer_sec"] == 1
+
+
 def test_start_scheduler_rejects_when_not_master(monkeypatch, seestar):
     seestar.is_client_master = lambda: False
     seestar.schedule["state"] = "stopped"
@@ -741,6 +782,15 @@ def test_fixed_size_ordered_dict_drops_oldest():
     assert list(d.keys()) == ["b", "c"]
 
 
+def test_response_dict_is_size_bounded(seestar):
+    # Regression: response_dict was built with FixedSizeOrderedDict(max=100),
+    # but the kwarg is `maxsize`. The wrong kwarg left maxsize=None (eviction
+    # disabled -> unbounded growth) and seeded a junk {'max': 100} entry.
+    assert seestar.response_dict.maxsize == 100
+    assert "max" not in seestar.response_dict
+    assert len(seestar.response_dict) == 0
+
+
 def test_deque_encoder_serializes_deque():
     from device.seestar_device import DequeEncoder
     import json
@@ -1094,6 +1144,22 @@ def test_update_equ_coord_and_view_state(seestar):
         {"method": "get_view_state", "result": {"View": {"a": 1}}}
     )
     assert seestar.view_state == {"a": 1}
+
+
+def test_view_state_timestamp_marks_replies_that_carry_a_view(monkeypatch, seestar):
+    monkeypatch.setattr("device.seestar_device.time.monotonic", lambda: 123.0)
+    assert seestar.view_state_ts is None
+
+    seestar.update_view_state(
+        {"method": "get_view_state", "result": {"View": {"stage": "Stack"}}}
+    )
+    assert seestar.view_state_ts == 123.0
+
+    # A reply without a View leaves the view, and when it arrived, unchanged.
+    monkeypatch.setattr("device.seestar_device.time.monotonic", lambda: 456.0)
+    seestar.update_view_state({"method": "get_view_state", "result": {}})
+    assert seestar.view_state == {"stage": "Stack"}
+    assert seestar.view_state_ts == 123.0
 
 
 def test_json_message_stamps_unique_auto_ids(monkeypatch, seestar):

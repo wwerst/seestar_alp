@@ -114,7 +114,36 @@ def get_platform():
 
 
 base_url = "http://" + get_listening_ip() + ":" + str(Config.port)
-simbad_url = "https://simbad.cds.unistra.fr/simbad/sim-id?output.format=ASCII&obj.bibsel=off&Ident="
+# SIMBAD hosts, tried in order. The CfA and IDIA mirrors serve the same sim-id
+# ASCII output and keep lookups working when CDS (Strasbourg) is unavailable,
+# as during its Nov 2026 outage.
+SIMBAD_HOSTS = (
+    "https://simbad.cds.unistra.fr",
+    "https://simbad.cfa.harvard.edu",
+    "https://simbad.idia.ac.za",
+)
+SIMBAD_QUERY_PATH = "/simbad/sim-id?output.format=ASCII&obj.bibsel=off&Ident="
+
+
+def fetch_simbad(obj_name):
+    """Return the first HTTP 200 SIMBAD response, or None if every host failed.
+
+    A 200 is final even when the object is unknown (SIMBAD reports that in the
+    body); only errors and non-200 replies (e.g. an outage page) move on to the
+    next mirror.
+    """
+    for host in SIMBAD_HOSTS:
+        try:
+            r = requests.get(host + SIMBAD_QUERY_PATH + obj_name, timeout=10)
+        except requests.RequestException as e:
+            logger.warning(f"SIMBAD lookup via {host} failed: {e}")
+            continue
+        if r.status_code == 200:
+            return r
+        logger.warning(f"SIMBAD lookup via {host} returned HTTP {r.status_code}")
+    return None
+
+
 messages: list[str] = []
 online = None
 client_master = True
@@ -2293,7 +2322,13 @@ def import_csv_schedule(input, telescope_id):
     reader = csv.DictReader(cleaned_input)
 
     for row in reader:
-        row = {key: value.strip() for key, value in row.items()}
+        # csv.DictReader yields None for short rows (fewer columns than the
+        # header) and a list for long rows (extra columns under a None key);
+        # normalise both to "" so .strip() below never crashes.
+        row = {
+            key: (value.strip() if isinstance(value, str) else "")
+            for key, value in row.items()
+        }
         action = row.pop("action", None)
 
         if not action:
@@ -2304,7 +2339,12 @@ def import_csv_schedule(input, telescope_id):
 
         for key, value in params.items():
             if "," in value:
-                params[key] = list(map(int, value.split(",")))
+                # Only treat a comma-separated value as an int list when every
+                # part is numeric; otherwise leave it as the original string
+                # (e.g. a target name like "M31, Andromeda" must not crash).
+                parts = [p.strip() for p in value.split(",")]
+                if parts and all(p.lstrip("-").isdigit() for p in parts):
+                    params[key] = list(map(int, parts))
             elif value.lower() in {"true", "false"}:
                 params[key] = value.lower() == "true"
             elif value.isdigit():
@@ -2348,11 +2388,14 @@ def import_csv_schedule(input, telescope_id):
                     "array_mode",
                 ]
                 if "session_time_sec" in params:
+                    # session_time_sec is the TOTAL; convert to per-panel. Guard
+                    # missing/zero panel counts so a legacy or hand-edited CSV
+                    # can't raise TypeError/ZeroDivisionError.
                     session_time_sec = params.pop("session_time_sec")
-                    ra_num = params.get("ra_num")
-                    dec_num = params.get("dec_num")
-                    panels = ra_num * dec_num
-                    panel_time_sec = session_time_sec / panels
+                    ra_num = params.get("ra_num") or 1
+                    dec_num = params.get("dec_num") or 1
+                    panels = (ra_num * dec_num) or 1
+                    panel_time_sec = int(session_time_sec) / panels
                     params["panel_time_sec"] = round(panel_time_sec)
                 mosaic_params = {
                     key: value
@@ -2395,7 +2438,7 @@ def import_csv_schedule(input, telescope_id):
                 do_schedule_action_device(
                     "start_up_sequence", startup_params, telescope_id
                 )
-            case "_":
+            case _:
                 logger.warning(f"Unknown action '{action}' encountered; skipping.")
 
 
@@ -3427,26 +3470,32 @@ class ScheduleImportResource:
         file_path = os.path.join(directory, selected_file)
         file_type = determine_file_type(file_path)
 
-        if file_type == "csv":
-            with open(file_path, "r", encoding="utf-8") as file:
-                string_data = file.read().splitlines()
-            import_csv_schedule(string_data, telescope_id)
+        # A malformed/legacy CSV must not surface as an HTTP 500; flash the
+        # error instead (mirroring ScheduleUploadResource).
+        try:
+            if file_type == "csv":
+                with open(file_path, "r", encoding="utf-8") as file:
+                    string_data = file.read().splitlines()
+                import_csv_schedule(string_data, telescope_id)
 
-        elif file_type == "json":
-            do_action_device(
-                "import_schedule",
-                telescope_id,
-                {"filepath": file_path, "is_retain_state": False},
-            )
+            elif file_type == "json":
+                do_action_device(
+                    "import_schedule",
+                    telescope_id,
+                    {"filepath": file_path, "is_retain_state": False},
+                )
 
-        else:
-            flash(
-                resp,
-                f"Invalid file type for {selected_file}. Only .csv or .json are allowed",
-            )
-            return redirect(f"/{telescope_id}/schedule")
+            else:
+                flash(
+                    resp,
+                    f"Invalid file type for {selected_file}. Only .csv or .json are allowed",
+                )
+                return redirect(f"/{telescope_id}/schedule")
 
-        flash(resp, f"Schedule imported from {selected_file}.")
+            flash(resp, f"Schedule imported from {selected_file}.")
+        except Exception as e:
+            flash(resp, f"Failed to import schedule from {selected_file}: {str(e)}")
+
         redirect(f"/{telescope_id}/schedule")
 
 
@@ -3905,7 +3954,9 @@ class LivePhotoResource(BaseResource):
 class LiveZoomResource(BaseResource):
     def on_post(self, req, resp, telescope_id: int = 1):
         zoom = int(req.media.get("zoom", 0))
-        output = method_sync("set_setting", params={"rtsp_roi_index": zoom})
+        output = method_sync(
+            "set_setting", telescope_id, params={"rtsp_roi_index": zoom}
+        )
         method_sync(
             "get_view_state", telescope_id, id=42
         )  # don't call this if event is less than 5 seconds?
@@ -4419,7 +4470,10 @@ class SettingsResource(BaseResource):
             if value is not None:
                 FormattedNewSettings["stack_dither"][member] = value
 
-        if fw >= 2670:
+        # Match the settings READ gate (fw > 2597 in render_settings); using a
+        # higher threshold here made expert_mode render as editable but silently
+        # fail to save on firmware in the 2598..2669 band.
+        if fw > 2597:
             FormattedNewSettings |= {
                 "expert_mode": str2bool(PostedSettings["expert_mode"]),
             }
@@ -4568,7 +4622,8 @@ class SettingsResource(BaseResource):
         plan_target_af_success = True
         viewplan_gohome_output = {"ErrorNumber": 0}
         viewplan_gohome_success = True
-        if fw >= 2670:
+        # Match the settings READ gate (fw > 2597); see expert_mode note above.
+        if fw > 2597:
             plan_target_af = str2bool(PostedSettings["plan_target_af"])
             plan_target_af_output, plan_target_af_success = _try_set_setting_variants(
                 [
@@ -4636,8 +4691,22 @@ class SettingsResource(BaseResource):
                 method_variants
             )
 
+        # The MAIN settings bundle (focal_pos, exp_ms, ...) must be judged with
+        # the inner-code-aware helper, not just ErrorNumber: the firmware returns
+        # an out-of-range rejection as Value.code == 204 while the outer call
+        # still reports ErrorNumber 0, which previously showed success even
+        # though the value did not take.
+        #
+        # drizzle / star_trails are single best-effort set_setting({"stack":...})
+        # calls with NO fallback variant: some firmware legitimately rejects the
+        # stack-nested form, and the UI tolerates that (unlike cont_capt and the
+        # stack-settings bundle, which DO have fallbacks judged via their own
+        # *_success flags). So they keep the lenient ErrorNumber-only check.
+        # dark_mode is fire-and-forget via method_async, also ErrorNumber-only.
+        settings_success = _did_set_setting_succeed(settings_output)
+
         if (
-            settings_output["ErrorNumber"]
+            not settings_success
             or stack_settings_output["ErrorNumber"]
             or not stack_settings_success
             or live_mode_output["ErrorNumber"]
@@ -8417,9 +8486,8 @@ class SimbadResource:
         objName = urllib.parse.quote_plus(
             req.get_param("name")
         )  # get the name to lookup from the request
-        try:
-            r = requests.get(simbad_url + objName, timeout=10)
-        except Exception:
+        r = fetch_simbad(objName)
+        if r is None:
             resp.status = falcon.HTTP_500
             resp.content_type = "application/text"
             resp.text = "Request had communications error."
@@ -9261,15 +9329,38 @@ def searchMinorPlanet(name):
     return json.dumps(data, indent=4)
 
 
+def local_db_path():
+    """Absolute path to the bundled local object catalog (alp.dat).
+
+    Resolved from the bundle/repo location rather than the working directory:
+    frozen (PyInstaller) builds unpack it under sys._MEIPASS, and the exe is
+    usually launched from its own folder, where data/ only holds skyfield
+    downloads.
+    """
+    if getattr(sys, "frozen", False):
+        base = sys._MEIPASS
+    else:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, "data", "alp.dat")
+
+
 def searchLocal(object):
+    db_path = local_db_path()
     try:
-        con = sqlite3.connect("data/alp.dat")
-    except Exception:
-        return
+        # Read-only URI: a plain connect() silently creates an empty database
+        # when the file is missing, which hides the real problem.
+        con = sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True)
+    except Exception as e:
+        logger.error(f"Local object database unavailable at {db_path}: {e}")
+        return ""
 
     cursor = con.cursor()
-    search = f"SELECT ra, dec, objectType, commonNames, identifiers FROM objects where identifiers like '%{object}%' or commonNames like '%{object}%' COLLATE NOCASE"
-    result = cursor.execute(search)
+    # Identifiers are stored as space-separated tokens without inner spaces
+    # ("NGC224 M31"), so "M 31" must be compacted to match; common names keep
+    # their spaces ("Eagle Nebula"). Bound parameters, not string formatting.
+    search = "SELECT ra, dec, objectType, commonNames, identifiers FROM objects where identifiers like ? or commonNames like ? COLLATE NOCASE"
+    compact = "".join(object.split())
+    result = cursor.execute(search, (f"%{compact}%", f"%{object.strip()}%"))
     sqlReturn = result.fetchall()
 
     if len(sqlReturn) > 0:
@@ -9292,7 +9383,17 @@ def searchLocal(object):
             else:
                 name = row[4]
 
-            data.append({"ra": row[0], "dec": row[1], "lp": lp, "objectName": name})
+            data.append(
+                {
+                    "ra": row[0],
+                    "dec": row[1],
+                    "lp": lp,
+                    "objectName": name,
+                    # catalogue ids (e.g. "M33"), so a caller can tell an exact
+                    # match from a substring hit such as M3 -> M30..M39
+                    "identifiers": row[4],
+                }
+            )
         con.close()
         return json.dumps(data, indent=4)
     return ""
@@ -9301,7 +9402,7 @@ def searchLocal(object):
 class GetCometCoordinates:
     @staticmethod
     def on_get(req, resp):
-        cometName = urllib.parse.quote_plus(req.get_param("cometname"))
+        cometName = urllib.parse.quote_plus(req.get_param("cometname") or "")
         rtn = searchComet(cometName)
         if len(rtn) == 0:
             resp.status = falcon.HTTP_404
@@ -9317,7 +9418,7 @@ class GetCometCoordinates:
 class GetMinorPlanetCoordinates:
     @staticmethod
     def on_get(req, resp):
-        minorname = urllib.parse.quote_plus(req.get_param("minorname"))
+        minorname = urllib.parse.quote_plus(req.get_param("minorname") or "")
         rtn = searchMinorPlanet(minorname)
         if len(rtn) == 0:
             resp.status = falcon.HTTP_404
@@ -9333,8 +9434,8 @@ class GetMinorPlanetCoordinates:
 class GetLocalSearch:
     @staticmethod
     def on_get(req, resp):
-        searchText = urllib.parse.quote_plus(req.get_param("target"))
-        rtn = searchLocal(searchText)
+        searchText = (req.get_param("target") or "").strip()
+        rtn = searchLocal(searchText) if searchText else ""
         if len(rtn) == 0:
             resp.status = falcon.HTTP_404
             resp.content_type = "application/text"
@@ -9408,7 +9509,7 @@ class ImagingProxyResource:
 class GetAAVSOSearch:
     @staticmethod
     def on_get(req: falcon.Request, resp: falcon.Response) -> None:
-        objName = urllib.parse.quote_plus(req.get_param("target"))
+        objName = urllib.parse.quote_plus(req.get_param("target") or "")
         aavso_URL = (
             "https://www.aavso.org/vsx/index.php?view=api.object&format=json&ident="
         )

@@ -552,6 +552,73 @@ def test_settings_post_tries_fallback_variants_for_firmware_specific_keys(monkey
     ) in captured["calls"]
 
 
+def test_settings_post_saves_firmware_keys_in_2598_2669_band(monkeypatch):
+    # Regression: render_settings exposes expert_mode / plan_target_af /
+    # viewplan_gohome at fw > 2597, but the SAVE gate required fw >= 2670, so on
+    # firmware in [2598, 2669] these rendered editable yet silently did not save.
+    # Both gates now use fw > 2597.
+    class DummyReq:
+        def __init__(self):
+            self.media = {
+                "stack_lenhance": "false",
+                "stack_dither_pix": "10",
+                "stack_dither_interval": "2",
+                "stack_dither_enable": "true",
+                "exp_ms_stack_l": "10000",
+                "exp_ms_continuous": "500",
+                "focal_pos": "1500",
+                "auto_power_off": "false",
+                "auto_3ppa_calib": "true",
+                "frame_calib": "true",
+                "plan_target_af": "true",
+                "viewplan_gohome": "true",
+                "expert_mode": "true",
+                "save_discrete_frame": "false",
+                "save_discrete_ok_frame": "true",
+                "light_duration_min": "10",
+                "stack_capt_type": "stack",
+                "stack_capt_num": "1",
+                "stack_brightness": "0",
+                "stack_contrast": "0",
+                "stack_saturation": "0",
+                "stack_dbe_enable": "false",
+                "heater_enable": "false",
+                "dark_mode": "false",
+                "stack_cont_capt": "true",
+                "stack_drizzle2x": "false",
+            }
+
+    calls = []
+
+    def fake_do_action_device(action, dev_num, parameters, is_schedule=False):
+        calls.append((action, parameters))
+        return {"ErrorNumber": 0, "Value": {"code": 0}}
+
+    monkeypatch.setattr(front_app, "get_firmware_ver_int", lambda _tid: 2600)
+    monkeypatch.setattr(front_app, "get_device_model", lambda _tid: "Seestar S50")
+    monkeypatch.setattr(front_app, "do_action_device", fake_do_action_device)
+    monkeypatch.setattr(
+        front_app.SettingsResource,
+        "render_settings",
+        staticmethod(lambda _req, _resp, _tid, output: None),
+    )
+
+    front_app.SettingsResource().on_post(DummyReq(), object(), 1)
+
+    sent_params = [
+        p.get("params")
+        for a, p in calls
+        if isinstance(p, dict) and isinstance(p.get("params"), dict)
+    ]
+    # plan_target_af is saved via a dedicated variant call, gated by fw > 2597.
+    assert any(
+        pp.get("plan_target_af") is True or pp.get("plan", {}).get("target_af") is True
+        for pp in sent_params
+    )
+    # expert_mode rides along in the main settings payload.
+    assert any("expert_mode" in pp for pp in sent_params)
+
+
 def test_get_device_settings_loads_discrete_save_flags_from_get_stack_setting(
     monkeypatch,
 ):
@@ -725,8 +792,13 @@ def test_settings_post_falls_back_to_set_stack_setting_for_discrete_flags(monkey
         params = parameters.get("params", {})
         if method == "set_setting" and params == {"stack": {"cont_capt": False}}:
             return {"ErrorNumber": 0, "Value": {"code": 0}}
+        if method == "set_setting" and params == {"stack": {"drizzle2x": False}}:
+            # Drizzle via set_setting succeeds here; this test targets the
+            # discrete-stack-settings fallback, not drizzle.
+            return {"ErrorNumber": 0, "Value": {"code": 0}}
         if method == "set_setting" and isinstance(params, dict) and "stack" in params:
-            # Simulate firmware that rejects stack payload via set_setting.
+            # Simulate firmware that rejects the stack-settings payload via
+            # set_setting (forcing the set_stack_setting fallback below).
             return {"ErrorNumber": 0, "Value": {"code": -1, "error": "unsupported"}}
         if method == "set_stack_setting":
             captured["stack_fallback_called"] = True
@@ -5541,3 +5613,317 @@ def test_settings_post_sends_only_valid_dither_values(
     )
 
     assert _sent_stack_dither(calls) == {"enable": True, **expected}
+
+
+def test_local_db_path_uses_bundle_dir_when_frozen(monkeypatch, tmp_path):
+    # PyInstaller builds unpack data files under sys._MEIPASS (_internal/),
+    # not the working directory, so the frozen app must look there.
+    monkeypatch.setattr(front_app.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(front_app.sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert front_app.local_db_path() == os.path.join(str(tmp_path), "data", "alp.dat")
+
+
+def test_local_db_path_uses_repo_data_dir_from_source(monkeypatch):
+    monkeypatch.delattr(front_app.sys, "frozen", raising=False)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(front_app.__file__)))
+    assert front_app.local_db_path() == os.path.join(repo_root, "data", "alp.dat")
+
+
+def test_search_local_finds_object_in_bundled_db(monkeypatch, tmp_path):
+    # The real catalog shipped in data/alp.dat must be found regardless of cwd.
+    monkeypatch.chdir(tmp_path)
+    rtn = front_app.searchLocal("M31")
+    assert rtn
+    first = json.loads(rtn)[0]
+    assert first["objectName"] == "Andromeda Galaxy"
+    assert first["ra"] == "00h42m44.35s"
+    assert not (tmp_path / "data").exists()
+
+
+def test_search_local_missing_db_does_not_create_empty_file(monkeypatch, tmp_path):
+    missing = tmp_path / "data" / "alp.dat"
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(front_app, "local_db_path", lambda: str(missing))
+    assert front_app.searchLocal("M31") == ""
+    assert not missing.exists()
+
+
+def test_build_workflow_bundles_alp_dat_into_data_dir():
+    # --add-data DEST is a directory: "data/alp.dat:data/alp.dat" would land
+    # the file at _internal/data/alp.dat/alp.dat, where the app never looks.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(
+        os.path.join(root, ".github", "workflows", "build_seestar_alp.yaml")
+    ) as f:
+        workflow = f.read()
+    entries = re.findall(r'--add-data="data/alp\.dat([;:])([^"]*)"', workflow)
+    assert len(entries) == 3, entries
+    assert all(dest == "data" for _sep, dest in entries), entries
+
+
+_SIMBAD_M31 = (
+    "Object M 31  ---  AGN  ---  OID=@1575544\n"
+    "Coordinates(ICRS,ep=J2000,eq=2000): 00 42 44.330  +41 16 07.50 (IR  ) C\n"
+)
+
+
+class _FakeSimbadResp:
+    def __init__(self, status_code, text):
+        self.status_code = status_code
+        self.text = text
+
+
+def _simbad_get(monkeypatch, replies):
+    """Patch requests.get; replies maps host substring -> response or exception."""
+    calls = []
+
+    def fake_get(url, timeout=None):
+        calls.append(url)
+        for host, reply in replies.items():
+            if host in url:
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+        raise AssertionError(f"unexpected url {url}")
+
+    monkeypatch.setattr(front_app.requests, "get", fake_get)
+    client = testing.TestClient(falcon.App())
+    client.app.add_route("/simbad", front_app.SimbadResource())
+    return client, calls
+
+
+def test_simbad_uses_primary_when_available(monkeypatch):
+    client, calls = _simbad_get(
+        monkeypatch, {"cds.unistra.fr": _FakeSimbadResp(200, _SIMBAD_M31)}
+    )
+    r = client.simulate_get("/simbad", params={"name": "M31"})
+    assert r.status_code == 200
+    assert r.text == "00h42m44.3s +41d16m7.5s off"
+    assert len(calls) == 1
+
+
+def test_simbad_falls_back_to_mirror_when_primary_is_down(monkeypatch):
+    # Nov 2026: CDS answered every sim-id query with a 404 "Page unavailable"
+    # HTML page during an outage, which surfaced as "Target Not Found".
+    client, calls = _simbad_get(
+        monkeypatch,
+        {
+            "cds.unistra.fr": _FakeSimbadResp(404, "<html>Page unavailable</html>"),
+            "cfa.harvard.edu": _FakeSimbadResp(200, _SIMBAD_M31),
+        },
+    )
+    r = client.simulate_get("/simbad", params={"name": "M31"})
+    assert r.status_code == 200
+    assert r.text.startswith("00h42m44.3s +41d16m7.5s")
+    assert "cfa.harvard.edu" in calls[1]
+
+
+def test_simbad_falls_back_on_connection_error(monkeypatch):
+    client, _calls = _simbad_get(
+        monkeypatch,
+        {
+            "cds.unistra.fr": front_app.requests.ConnectionError("down"),
+            "cfa.harvard.edu": front_app.requests.Timeout("slow"),
+            "idia.ac.za": _FakeSimbadResp(200, _SIMBAD_M31),
+        },
+    )
+    r = client.simulate_get("/simbad", params={"name": "M31"})
+    assert r.status_code == 200
+
+
+def test_simbad_unknown_object_does_not_try_mirrors(monkeypatch):
+    client, calls = _simbad_get(
+        monkeypatch,
+        {"cds.unistra.fr": _FakeSimbadResp(200, "!! 'xyz' incorrect format\n")},
+    )
+    r = client.simulate_get("/simbad", params={"name": "xyz"})
+    assert r.status_code == 404
+    assert len(calls) == 1
+
+
+def test_simbad_all_mirrors_down_reports_comms_error(monkeypatch):
+    down = _FakeSimbadResp(503, "unavailable")
+    client, calls = _simbad_get(
+        monkeypatch,
+        {"cds.unistra.fr": down, "cfa.harvard.edu": down, "idia.ac.za": down},
+    )
+    r = client.simulate_get("/simbad", params={"name": "M31"})
+    assert r.status_code == 500
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    "target, expected",
+    [
+        ("M31", "Andromeda Galaxy"),
+        ("M 31", "Andromeda Galaxy"),  # catalog stores identifiers without spaces
+        ("NGC 7000", "North America Nebula"),
+        ("Eagle Nebula", "Eagle Nebula,Star Queen"),  # common names keep spaces
+        ("Barnard's Merope", "Barnard's Merope Nebula"),
+    ],
+)
+def test_local_search_endpoint_matches_spaced_names(target, expected):
+    client = testing.TestClient(falcon.App())
+    client.app.add_route("/localsearch", front_app.GetLocalSearch())
+    r = client.simulate_get("/localsearch", params={"target": target})
+    assert r.status_code == 200, r.text
+    assert expected in [o["objectName"] for o in json.loads(r.text)]
+
+
+def test_local_search_endpoint_unknown_object_is_404():
+    client = testing.TestClient(falcon.App())
+    client.app.add_route("/localsearch", front_app.GetLocalSearch())
+    r = client.simulate_get("/localsearch", params={"target": "NoSuchThing12345"})
+    assert r.status_code == 404
+
+
+def test_live_zoom_forwards_telescope_id(monkeypatch):
+    # Regression: LiveZoomResource.on_post dropped telescope_id, so changing
+    # zoom always set rtsp_roi_index on device 1 regardless of targeted scope.
+    from types import SimpleNamespace
+
+    calls = []
+
+    def fake_method_sync(method, telescope_id=1, **kwargs):
+        calls.append((method, telescope_id, kwargs))
+        return {"ErrorNumber": 0}
+
+    monkeypatch.setattr(front_app, "method_sync", fake_method_sync)
+
+    req = SimpleNamespace(media={"zoom": 2})
+    resp = SimpleNamespace()
+    front_app.LiveZoomResource().on_post(req, resp, telescope_id=3)
+
+    set_setting_calls = [c for c in calls if c[0] == "set_setting"]
+    assert set_setting_calls, "set_setting was not called"
+    assert set_setting_calls[0][1] == 3  # telescope_id forwarded
+    assert set_setting_calls[0][2]["params"] == {"rtsp_roi_index": 2}
+
+
+def test_import_csv_schedule_tolerates_malformed_rows(monkeypatch):
+    # Regression: short rows (None values -> AttributeError), comma-bearing
+    # non-numeric values like "M31, Andromeda" (-> ValueError on int()), and
+    # start_mosaic rows with missing/zero panel counts (-> TypeError /
+    # ZeroDivisionError) used to crash import.
+    calls = []
+    monkeypatch.setattr(
+        front_app,
+        "do_schedule_action_device",
+        lambda action, params, tid: calls.append((action, params)),
+    )
+
+    csv_lines = [
+        "action,target_name,ra,dec,ra_num,dec_num,session_time_sec",
+        "wait_for",  # short row: missing trailing columns -> None values
+        'start_mosaic,"M31, Andromeda",1.0,2.0,,,600',  # comma in name, no panels
+        "start_mosaic,M42,1.0,2.0,0,0,600",  # zero panel counts
+    ]
+
+    front_app.import_csv_schedule(csv_lines, 1)  # must not raise
+
+    actions = [a for a, _ in calls]
+    assert actions.count("start_mosaic") == 2
+    assert "wait_for" in actions
+
+
+def test_settings_post_reports_error_on_inner_code_rejection(monkeypatch):
+    # Regression: an out-of-range value rejected by firmware as Value.code 204
+    # (while the outer call still reports ErrorNumber 0) was shown as
+    # "Successfully Updated Settings." The main set_setting result is now judged
+    # with the inner-code-aware helper.
+    class DummyReq:
+        def __init__(self):
+            self.media = {
+                "stack_lenhance": "false",
+                "stack_dither_pix": "10",
+                "stack_dither_interval": "2",
+                "stack_dither_enable": "true",
+                "exp_ms_stack_l": "10000",
+                "exp_ms_continuous": "500",
+                "focal_pos": "1500",
+                "auto_power_off": "false",
+                "auto_3ppa_calib": "true",
+                "frame_calib": "true",
+                "plan_target_af": "true",
+                "viewplan_gohome": "true",
+                "expert_mode": "false",
+                "save_discrete_frame": "false",
+                "save_discrete_ok_frame": "true",
+                "light_duration_min": "10",
+                "stack_capt_type": "stack",
+                "stack_capt_num": "1",
+                "stack_brightness": "0",
+                "stack_contrast": "0",
+                "stack_saturation": "0",
+                "stack_dbe_enable": "false",
+                "heater_enable": "false",
+                "dark_mode": "false",
+                "stack_cont_capt": "true",
+                "stack_drizzle2x": "false",
+            }
+
+    captured = {"output": None}
+
+    def fake_do_action_device(action, dev_num, parameters, is_schedule=False):
+        if action == "method_async":
+            return {"ErrorNumber": 0, "Value": {"code": 0}}
+        params = parameters.get("params", {})
+        # The main FormattedNewSettings payload carries stack_lenhance; simulate
+        # the firmware rejecting an out-of-range value inside it (code 204).
+        if isinstance(params, dict) and "stack_lenhance" in params:
+            return {"ErrorNumber": 0, "Value": {"code": 204}}
+        return {"ErrorNumber": 0, "Value": {"code": 0}}
+
+    monkeypatch.setattr(front_app, "get_firmware_ver_int", lambda _tid: 2670)
+    monkeypatch.setattr(front_app, "get_device_model", lambda _tid: "Seestar S50")
+    monkeypatch.setattr(front_app, "do_action_device", fake_do_action_device)
+    monkeypatch.setattr(
+        front_app.SettingsResource,
+        "render_settings",
+        staticmethod(
+            lambda _req, _resp, _tid, output: captured.__setitem__("output", output)
+        ),
+    )
+
+    front_app.SettingsResource().on_post(DummyReq(), object(), 1)
+
+    assert captured["output"] == "Error Updating Settings."
+
+
+def test_import_csv_schedule_warns_on_unknown_action(monkeypatch):
+    # Regression: `case "_"` matched only the literal string "_", so the
+    # intended catch-all warning for unknown actions never fired. `case _` is
+    # the real wildcard.
+    warnings = []
+
+    class _CapLogger:
+        def warning(self, msg, *a, **k):
+            warnings.append(msg)
+
+        def info(self, *a, **k):
+            pass
+
+        def error(self, *a, **k):
+            pass
+
+        def debug(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(front_app, "logger", _CapLogger())
+    monkeypatch.setattr(front_app, "do_schedule_action_device", lambda *a, **k: None)
+
+    front_app.import_csv_schedule(["action,x", "bogus_action,1"], 1)
+
+    assert any("Unknown action" in w for w in warnings)
+
+
+def test_comet_search_missing_param_is_404_not_500(monkeypatch):
+    # Regression: quote_plus(req.get_param("cometname")) crashed with TypeError
+    # (HTTP 500) when the param was absent; now it 404s gracefully.
+    monkeypatch.setattr(front_app, "searchComet", lambda name: "")
+    client = testing.TestClient(falcon.App())
+    client.app.add_route("/getcomet", front_app.GetCometCoordinates())
+
+    r = client.simulate_get("/getcomet")  # no cometname param
+
+    assert r.status_code == 404
