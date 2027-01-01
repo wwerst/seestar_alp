@@ -19,7 +19,9 @@ class MessageParams(TypedDict):
     result: NotRequired[str]
 
 
-ScheduleState = Literal["starting", "working", "stopped", "stopping", "paused", "complete"]
+ScheduleState = Literal[
+    "starting", "working", "stopped", "stopping", "paused", "complete"
+]
 
 
 class Schedule(TypedDict):
