@@ -36,13 +36,19 @@ from astropy.coordinates import EarthLocation
 from device.plant_limits import AzimuthLimits, CumulativeAzTracker
 from device.reference_provider import ReferenceProvider
 from device.servo_core import AngleConv, AxisMode, MagFn, servo_tick
-from device.sun_safety import SunSafetyLocked, is_sun_safe as _is_sun_safe
+from device.sun_safety import (
+    SunSafetyLocked,
+    is_sun_safe as _is_sun_safe,
+    monitor_options,
+)
 from device.velocity_controller import (
     MAIN_RATE_DEGS,
+    SPEED_PER_DEG_PER_SEC,
     VC_TAU_S,
     MountClient,
     measure_altaz_timed,
     speed_move,
+    stop_motion,
     wrap_pm180,
 )
 
@@ -112,6 +118,9 @@ class TickInfo:
     err_az_deg: float
     err_el_deg: float
     ref_stale: bool
+    # Actual encoder-minus-provider offsets, fixed at the start of tracking.
+    anchor_az_deg: float | None = None
+    anchor_el_deg: float | None = None
 
 
 @dataclass
@@ -257,6 +266,8 @@ def track(
     dry_run: bool = False,
     offset_provider: Callable[[], OffsetSnapshot] | None = None,
     tick_callback: Callable[[TickInfo], None] | None = None,
+    lease_expired: Callable[[], bool] | None = None,
+    sample_current: Callable[[], bool] | None = None,
 ) -> TrackResult:
     """Indefinite FF+FB tick loop tracking a ReferenceProvider.
 
@@ -415,6 +426,10 @@ def track(
             if stop_signal.is_set():
                 exit_reason = "stop_signal"
                 break
+            if lease_expired is not None and lease_expired():
+                exit_reason = "jog_expired"
+                errors.append("Jog lease expired. Reload the page to resume motion.")
+                break
             if elapsed > max_duration_s:
                 exit_reason = "timeout"
                 errors.append(f"max_duration_s={max_duration_s} reached")
@@ -560,15 +575,29 @@ def track(
             if diag.sat_el:
                 sat_el += 1
 
-            # 4. Cable-wrap runtime check (compare current cum_az, not command).
-            if az_limits is not None and not az_limits.contains_cum(cur_cum_az):
-                exit_reason = "cable_wrap"
-                errors.append(
-                    f"cum_az={cur_cum_az:+.3f}° outside usable "
-                    f"[{az_limits.usable_ccw_cum_deg:+.1f}, "
-                    f"{az_limits.usable_cw_cum_deg:+.1f}]"
-                )
-                break
+            # A lost next tick lets this command run for its entire firmware
+            # lifetime. Check the quantized vector before each refresh.
+            if az_limits is not None:
+                travel = cmd.speed * cmd.dur_sec / SPEED_PER_DEG_PER_SEC
+                angle_rad = math.radians(cmd.angle)
+                end_az = cur_cum_az + travel * math.cos(angle_rad)
+                end_el = cur_el + travel * math.sin(angle_rad)
+                if not all(az_limits.contains_cum(az) for az in (cur_cum_az, end_az)):
+                    exit_reason = "cable_wrap"
+                    errors.append(
+                        f"cum_az={cur_cum_az:+.3f}° to {end_az:+.3f}° outside usable "
+                        f"[{az_limits.usable_ccw_cum_deg:+.1f}, {az_limits.usable_cw_cum_deg:+.1f}]"
+                    )
+                    break
+                if not all(
+                    az_limits.el_usable_down_deg <= el <= az_limits.el_usable_up_deg
+                    for el in (cur_el, end_el)
+                ):
+                    exit_reason = "elevation_limit"
+                    errors.append(
+                        f"elevation {cur_el:+.3f}° to {end_el:+.3f}° outside usable range"
+                    )
+                    break
 
             # 4b. Sun-avoidance runtime net. Coarse check on the
             #     reference sample's (az_cum, el) treated as sky — valid
@@ -585,7 +614,8 @@ def track(
             sun_az, sun_el = _sun_check_sky_azel(
                 sun_mount_frame, ref.az_cum_deg % 360.0, float(ref.el_deg)
             )
-            sun_safe, sun_reason = _is_sun_safe(sun_az, sun_el)
+            options = monitor_options(getattr(cli, "device", None))
+            sun_safe, sun_reason = _is_sun_safe(sun_az, sun_el, **options)
             if sun_safe:
                 if not (math.isfinite(eff_ref_az) and math.isfinite(eff_ref_el)):
                     # Fail closed: a NaN pointing would compare "safe".
@@ -600,7 +630,7 @@ def track(
                         eff_ref_az % 360.0,
                         max(-90.0, min(90.0, float(eff_ref_el))),
                     )
-                    sun_safe, sun_reason = _is_sun_safe(cmd_az, cmd_el)
+                    sun_safe, sun_reason = _is_sun_safe(cmd_az, cmd_el, **options)
                     if not sun_safe:
                         sun_reason = f"{sun_reason} (commanded pointing)"
             if not sun_safe:
@@ -612,7 +642,19 @@ def track(
             speed = cmd.speed
             angle = cmd.angle
 
-            # 6. Issue and log.
+            # 6. Measurement and safety checks can block. Recheck permission
+            # immediately before refreshing the firmware's motion command.
+            if stop_signal.is_set():
+                exit_reason = "stop_signal"
+                break
+            if lease_expired is not None and lease_expired():
+                exit_reason = "jog_expired"
+                errors.append("Jog lease expired. Reload the page to resume motion.")
+                break
+            if sample_current is not None and not sample_current():
+                # A key release or target change overtook this sample.
+                # Discard it and calculate from the new target immediately.
+                continue
             if not dry_run and speed > 0:
                 try:
                     speed_move(cli, speed, angle, TICK_CMD_DUR_S)
@@ -676,6 +718,8 @@ def track(
                             err_az_deg=err_az,
                             err_el_deg=err_el,
                             ref_stale=ref.stale,
+                            anchor_az_deg=az_offset,
+                            anchor_el_deg=el_offset,
                         )
                     )
                 except Exception:
@@ -690,13 +734,15 @@ def track(
             if sleep_for > 0:
                 stop_signal.wait(timeout=sleep_for)
     finally:
-        # Zero the motor no matter why we exited. Swallow failures — we
-        # prefer to report the original exit reason.
+        # Preserve the primary error, but a rejected stop must never look
+        # like a successful end of track or operator cancellation.
         if not dry_run:
             try:
-                speed_move(cli, 0, 0, TICK_CMD_DUR_S)
-            except Exception:
-                pass
+                stop_motion(cli, dur_sec=TICK_CMD_DUR_S)
+            except Exception as exc:
+                errors.append(f"motor stop failed: {exc}")
+                if exit_reason in ("end_of_track", "stop_signal"):
+                    exit_reason = "mount_error"
         if az_tracker is not None:
             try:
                 az_tracker.save()
@@ -729,47 +775,20 @@ def track(
 def _mount_azel_to_sky(
     mount_frame: Any, az_deg: float, el_deg: float
 ) -> tuple[float, float]:
-    """Rotate a mount-frame (az, el) into topocentric sky (az, el).
+    from device.sun_safety import rotate_pointing
 
-    ``MountFrame.topo_to_mount`` rotates topocentric ENU into the mount
-    frame; being a rotation it is orthonormal, so its transpose inverts it.
-    An identity frame (uncalibrated) returns the input unchanged, which is
-    exactly the conservative fallback the sun-safety net used before.
-    """
-    r = np.asarray(mount_frame.topo_to_mount, dtype=float)
-    az = math.radians(az_deg)
-    el = math.radians(el_deg)
-    # Mount-ENU unit vector, matching MountFrame.ecef_to_mount_azel's
-    # az = atan2(east, north), el = arcsin(up) convention.
-    east = math.cos(el) * math.sin(az)
-    north = math.cos(el) * math.cos(az)
-    up = math.sin(el)
-    topo = r.T @ np.array([east, north, up], dtype=float)
-    sky_az = (math.degrees(math.atan2(float(topo[0]), float(topo[1]))) + 360.0) % 360.0
-    sky_el = math.degrees(math.asin(max(-1.0, min(1.0, float(topo[2])))))
-    return sky_az, sky_el
+    return rotate_pointing(mount_frame, az_deg, el_deg)
 
 
-def _sun_check_sky_azel(
-    mount_frame: Any, az_deg: float, el_deg: float
-) -> tuple[float, float]:
-    """Mount-frame (az, el) -> sky (az, el) for the per-tick sun net.
-
-    Uses :func:`_mount_azel_to_sky` when the provider has a mount frame.
-    With no frame, or if the transform raises, it falls back to treating
-    the mount az/el as sky (the conservative pre-calibration behavior).
-    """
+def _sun_check_sky_azel(mount_frame, az_deg, el_deg):
+    """A broken calibration must not silently become an identity mapping."""
     if mount_frame is None:
         return az_deg, el_deg
     try:
         return _mount_azel_to_sky(mount_frame, az_deg, el_deg)
-    except Exception as exc:
-        logger.debug(
-            "mount->sky transform for sun check failed (%s); "
-            "falling back to mount az/el",
-            exc,
-        )
-        return az_deg, el_deg
+    except (ValueError, TypeError, AttributeError) as exc:
+        logger.error("Invalid sun-check frame: %s", exc)
+        return math.nan, math.nan
 
 
 def _build_result(

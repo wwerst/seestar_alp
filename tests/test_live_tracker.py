@@ -279,7 +279,7 @@ class _StationaryProvider:
     """Minimal ReferenceProvider used to verify session lifecycle without
     driving the real FF loop long enough to matter."""
 
-    def __init__(self, t0: float, duration_s: float = 3.0):
+    def __init__(self, t0: float, duration_s: float = 15.0):
         self._t0 = t0
         self._t1 = t0 + duration_s
 
@@ -756,7 +756,7 @@ def test_auto_slew_passes_cable_limits_to_move_to_ff(monkeypatch):
     from device.plant_limits import AzimuthLimits, CumulativeAzTracker
 
     monkeypatch.setattr(ss, "is_sun_safe", lambda *a, **k: (True, ""))
-    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli: None)
+    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli, **kw: None)
 
     captured: dict = {}
 
@@ -787,6 +787,7 @@ def test_auto_slew_passes_cable_limits_to_move_to_ff(monkeypatch):
 
     assert captured.get("az_limits") is limits
     assert captured.get("az_tracker") is tracker
+    assert captured.get("stop_signal") is session._stop_evt
 
 
 # --------- sun-refusal terminal / direct motor stop (findings 5, 7) ------
@@ -802,7 +803,7 @@ def test_run_preslew_sun_refusal_is_terminal(tmp_path, monkeypatch):
     monkeypatch.setattr(
         ss, "is_sun_safe", lambda *a, **k: (False, "sun_avoidance: forced")
     )
-    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli: None)
+    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli, **kw: None)
 
     class _FakeCli:
         def method_sync(self, method, params=None):
@@ -832,7 +833,7 @@ def test_run_preslew_sun_refusal_is_terminal(tmp_path, monkeypatch):
 
 def test_run_direct_motor_stop_bypasses_sun_lockout(tmp_path, monkeypatch):
     """During a sun-safety emergency lockout the wrapper-based exit stop is
-    refused; _run must issue a direct scope_speed_move(0) so the motor still
+    refused. The tracking loop must issue a direct stop so the motor still
     halts on session exit."""
     import device.live_tracker as lt
     from device.sun_safety import SunSafetyMonitor, get_sun_monitor, set_sun_monitor
@@ -869,7 +870,7 @@ def test_run_direct_motor_stop_bypasses_sun_lockout(tmp_path, monkeypatch):
         set_sun_monitor(prev)
 
     # The only scope_speed_move reaching the mount under lockout is the
-    # direct bypass in _run's finally.
+    # direct bypass in track's finally.
     assert cli.state.commands_received >= 1
     assert cli.state.last_cmd is not None
     assert cli.state.last_cmd[0] == 0
@@ -1115,7 +1116,7 @@ def test_auto_slew_sun_check_transforms_mount_to_sky(monkeypatch):
     from device.streaming_controller import _mount_azel_to_sky
     from device.target_frame import MountFrame
 
-    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli: None)
+    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli, **kw: None)
 
     captured: dict = {}
 
@@ -1132,7 +1133,7 @@ def test_auto_slew_sun_check_transforms_mount_to_sky(monkeypatch):
         def __init__(self, t0, mount_frame):
             self.mount_frame = mount_frame
             self._t0 = t0
-            self._t1 = t0 + 3.0
+            self._t1 = t0 + 15.0
 
         def sample(self, t):
             return ReferenceSample(
@@ -1343,7 +1344,7 @@ def test_run_preslew_move_failure_is_terminal(tmp_path, monkeypatch):
     from device import sun_safety as ss
 
     monkeypatch.setattr(ss, "is_sun_safe", lambda *a, **k: (True, ""))
-    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli: None)
+    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli, **kw: None)
 
     def _boom(cli, **kwargs):
         raise RuntimeError("motor fault")
@@ -1374,7 +1375,7 @@ def test_run_preslew_move_failure_is_terminal(tmp_path, monkeypatch):
 def test_auto_slew_measure_failure_is_terminal(monkeypatch, tmp_path):
     import device.live_tracker as lt
 
-    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli: None)
+    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli, **kw: None)
 
     class _BrokenCli:
         def method_sync(self, method, params=None):
@@ -1393,7 +1394,7 @@ def test_auto_slew_non_convergence_is_terminal(monkeypatch, tmp_path):
     from device import sun_safety as ss
 
     monkeypatch.setattr(ss, "is_sun_safe", lambda *a, **k: (True, ""))
-    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli: None)
+    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli, **kw: None)
 
     def _short_move(cli, **kwargs):
         # Stops 10 deg short in az and reports no convergence.
@@ -1425,7 +1426,7 @@ def test_auto_slew_converged_move_is_not_terminal(monkeypatch, tmp_path):
     from device import sun_safety as ss
 
     monkeypatch.setattr(ss, "is_sun_safe", lambda *a, **k: (True, ""))
-    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli: None)
+    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli, **kw: None)
 
     def _fake_move(cli, **kwargs):
         return (kwargs["target_el_deg"], kwargs["target_az_deg"], {"converged": True})
@@ -1454,7 +1455,7 @@ class _FixedAzElProvider:
 
     def __init__(self, t0: float, az_cum_deg: float, el_deg: float):
         self._t0 = t0
-        self._t1 = t0 + 3.0
+        self._t1 = t0 + 15.0
         self._az = float(az_cum_deg)
         self._el = float(el_deg)
 
@@ -1495,7 +1496,7 @@ def test_auto_slew_refuses_when_path_crosses_sun_cone(monkeypatch, tmp_path):
     from device import sun_safety as ss
 
     monkeypatch.setattr(ss, "is_sun_safe", _stub_sun_at_az(180.0))
-    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli: None)
+    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli, **kw: None)
 
     moves: list = []
 
@@ -1529,7 +1530,7 @@ def test_auto_slew_path_clear_of_sun_proceeds(monkeypatch, tmp_path):
     from device import sun_safety as ss
 
     monkeypatch.setattr(ss, "is_sun_safe", _stub_sun_at_az(0.0))
-    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli: None)
+    monkeypatch.setattr(lt, "ensure_scenery_mode", lambda cli, **kw: None)
 
     moves: list = []
 

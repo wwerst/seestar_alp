@@ -199,3 +199,25 @@ def test_freeze_during_preflight_discards_inflight_jog(streaming, monkeypatch):
     )
     assert result.ok
     assert mount.commands == [(0, 0, 1)]
+
+
+@pytest.mark.parametrize(
+    "rates, reason", [((4, 0), "cable_wrap"), ((0, 4), "elevation_limit")]
+)
+def test_reject_command_that_could_reach_limit_before_expiry(streaming, rates, reason):
+    from device.plant_limits import AzimuthLimits
+
+    clock, mount = streaming
+    provider = cm.StaticReferenceProvider()
+    provider.set_jog(*rates)
+    limits = AzimuthLimits(-450, 26, el_usable_up_deg=21)
+    result = sc.track(
+        mount,
+        provider,
+        az_limits=limits,
+        stop_signal=ClockEvent(clock),
+        lease_expired=provider.lease_expired,
+        max_duration_s=5,
+    )
+    assert result.exit_reason == reason
+    assert mount.commands == [(0, 0, 1)]
