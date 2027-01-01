@@ -1,16 +1,18 @@
 """Live tracking CLI — drive the Seestar S50 from a JSONL trajectory.
 
 Boots an Alpaca client, hooks a `PositionLogger` for post-hoc analysis,
-builds a `JsonlECEFProvider` with an identity `MountFrame`, pre-checks
-cable-wrap + elevation feasibility, then runs `StreamingFFController.track`.
+builds a `JsonlECEFProvider` using the selected device's observer and
+calibration, then checks cable-wrap and elevation before tracking.
 
 Safety:
 - `--dry-run` runs the whole loop including logging but sends no motor
   commands. Use this before every live run.
 - SIGINT stops cleanly within one tick.
-- Each `scope_speed_move` carries a 1 s TTL so a killed script doesn't keep
-  the motor running.
-- `--skip-precheck` bypasses the cable-wrap / el-limit gate; off by default.
+- Each `scope_speed_move` requests a 1 s TTL. Verify expiry on your firmware.
+- `--skip-precheck` skips the advisory trajectory scan only. Runtime
+  motion limits and ownership still apply.
+- Default relative tracking follows a manually acquired target. Use
+  `--absolute` only after calibrating and pre-positioning the telescope.
 
 Example:
 
@@ -34,12 +36,12 @@ from pathlib import Path
 from astropy.coordinates import EarthLocation
 
 from device.alpaca_client import AlpacaClient
+from device.live_tracker import load_session_mount_frame
+from device.mount_client import motion_session
 from device.plant_limits import AzimuthLimits, CumulativeAzTracker
-from device.reference_provider import JsonlECEFProvider
+from device.reference_provider import JsonlECEFProvider, starting_cumulative_azimuth
 from device.streaming_controller import pre_check, track
-from device.target_frame import MountFrame
 from device.velocity_controller import PositionLogger, measure_altaz_timed
-from scripts.trajectory.observer import build_site
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -104,7 +106,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--no-calibration", action="store_true",
-        help="Ignore device/mount_calibration.json, use identity frame",
+        help="Use an identity rotation at the selected device's site",
+    )
+    parser.add_argument(
+        "--absolute", action="store_true",
+        help="Track calibrated absolute pointing instead of the manually acquired offset",
     )
     args = parser.parse_args(argv)
 
@@ -112,25 +118,29 @@ def main(argv: list[str] | None = None) -> int:
         print(f"trajectory not found: {args.trajectory}", file=sys.stderr)
         return 2
 
-    site = build_site()
+    if args.absolute and args.no_calibration:
+        parser.error("--absolute requires calibration")
+
+    try:
+        mount_frame = load_session_mount_frame(
+            args.device,
+            required=args.absolute,
+            use_calibration=not args.no_calibration,
+        )
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        print(f"[track] unable to load device frame: {exc}", file=sys.stderr)
+        return 2
+
+    site = mount_frame.site
     loc = EarthLocation.from_geodetic(
         lon=site.lon_deg, lat=site.lat_deg, height=site.alt_m,
     )
-    _cal_path = _REPO_ROOT / "device" / "mount_calibration.json"
-    if _cal_path.exists() and not getattr(args, "no_calibration", False):
-        mount_frame = MountFrame.from_calibration_json(_cal_path, site)
-        _cal = json.loads(_cal_path.read_text())
-        print(
-            f"[track] using mount calibration: yaw_offset="
-            f"{_cal['yaw_offset_deg']:+.2f}°  "
-            f"(residual {_cal.get('residual_rms_deg', 0.0):.2f}°, "
-            f"{_cal.get('n_stations', '?')} stations)",
-            file=sys.stderr,
-        )
-    else:
-        mount_frame = MountFrame.from_identity_enu(site)
-        print("[track] using identity mount frame (no calibration)",
-              file=sys.stderr)
+    print(
+        f"[track] device {args.device} at {site.lat_deg:.6f}, {site.lon_deg:.6f} "
+        f"({site.alt_m:.1f} m), calibrated={mount_frame.calibrated}, "
+        f"absolute={args.absolute}",
+        file=sys.stderr,
+    )
 
     try:
         provider = JsonlECEFProvider(args.trajectory, mount_frame)
@@ -148,14 +158,9 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
 
-    az_limits = AzimuthLimits.load()
-    if az_limits is None:
-        print("[track] WARNING: AzimuthLimits.load() returned None; "
-              "cable-wrap enforcement disabled", file=sys.stderr)
-
     # ---- pre-check ---------------------------------------------------
     pre = pre_check(
-        provider, az_limits=az_limits,
+        provider, az_limits=None,
         el_max_deg=args.el_max_deg, el_min_deg=-args.el_max_deg,
         tick_dt=args.tick_dt, tau_s=args.tau_s, v_max=args.v_max,
     )
@@ -176,8 +181,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"    (FF command saturates on {pre.v_saturation_ticks} tick(s); "
               "mount will clip but continue)", file=sys.stderr)
 
-    # ---- connect mount ----------------------------------------------
+    # Waiting may take hours. Claim ownership, validate the pinned observer
+    # and establish the cable datum only after reaching the requested start.
+    stop_signal = threading.Event()
+    _wait_for_start(t_start_traj - args.start_offset_s, pass_name, stop_signal)
     cli = AlpacaClient(args.host, args.port, args.device)
+    try:
+        with motion_session(cli, enabled=not args.dry_run):
+            return _run_owned(args, cli, provider, loc, pass_name, stop_signal)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"[track] motion session failed: {exc}", file=sys.stderr)
+        return 4
+
+
+def _run_owned(args, cli, provider, loc, pass_name, stop_signal):
+    provider.mount_frame.check_current()
+    az_limits = AzimuthLimits.for_telescope(args.device)
+    if az_limits is None and not args.dry_run:
+        print("[track] missing travel limits for this device", file=sys.stderr)
+        return 3
     try:
         alt0, az0_wrapped, _fw_t = measure_altaz_timed(cli, loc)
     except Exception as exc:
@@ -188,6 +210,22 @@ def main(argv: list[str] | None = None) -> int:
         f"az={az0_wrapped:+.3f}°, el={alt0:+.3f}°",
         file=sys.stderr,
     )
+
+    tracker = CumulativeAzTracker.for_telescope(args.device, az0_wrapped, limits=az_limits)
+    cur_cum = tracker.update(az0_wrapped)
+    az_limits = tracker.effective_limits(az_limits)
+    start = starting_cumulative_azimuth(
+        provider, cur_cum, time.time() + args.latency_s, absolute_mode=args.absolute
+    )
+    pre = pre_check(
+        provider, az_limits=az_limits, starting_cum_az_deg=start,
+        el_max_deg=args.el_max_deg, el_min_deg=-args.el_max_deg,
+        tick_dt=args.tick_dt, tau_s=args.tau_s, v_max=args.v_max,
+    )
+    print(f"[track] cum_az anchor = {cur_cum:+.3f}°", file=sys.stderr)
+    if not pre.feasible and not args.skip_precheck:
+        print(f"[track] pre-check failed: {', '.join(pre.notes)}", file=sys.stderr)
+        return 3
 
     # ---- position logger -------------------------------------------
     position_logger: PositionLogger | None = None
@@ -222,15 +260,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"[track] logging to {log_path}", file=sys.stderr)
 
-    # ---- az tracker -----------------------------------------------
-    tracker = CumulativeAzTracker.load_or_fresh(current_wrapped_az_deg=az0_wrapped)
-    print(f"[track] cum_az anchor = {tracker.cum_az_deg:+.3f}°", file=sys.stderr)
-
-    # ---- wait for start + run -------------------------------------
-    stop_signal = threading.Event()
-    desired_start = t_start_traj - args.start_offset_s
-    _wait_for_start(desired_start, pass_name, stop_signal)
-
     print("[track] engaging controller — Ctrl-C to abort cleanly",
           file=sys.stderr)
     try:
@@ -238,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
             cli, provider,
             tick_dt=args.tick_dt, latency_s=args.latency_s, tau_s=args.tau_s,
             kp_pos=args.kp_pos, v_corr_max=args.v_corr_max, v_max=args.v_max,
-            az_limits=az_limits, az_tracker=tracker,
+            az_limits=az_limits, az_tracker=tracker, absolute_mode=args.absolute,
             position_logger=position_logger,
             stop_signal=stop_signal,
             max_duration_s=args.max_duration_s,
@@ -269,6 +298,12 @@ def main(argv: list[str] | None = None) -> int:
         f"(saturations: {result.sat_el_ticks})",
         file=sys.stderr,
     )
+    if result.acquisition_error_deg is not None:
+        print(
+            f"    acquisition error={result.acquisition_error_deg:.3f}°  "
+            f"sky RMS={result.sky_err_rms}°  peak={result.sky_err_peak}°",
+            file=sys.stderr,
+        )
     for e in result.errors:
         print(f"    ! {e}", file=sys.stderr)
     if log_path:

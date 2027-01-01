@@ -299,3 +299,78 @@ def test_starting_turn_differs_between_absolute_and_relative(frame):
     # survive only in the calibrated preflight, on the correct turn.
     assert starting_cumulative_azimuth(provider, 385, 100, absolute_mode=True) == 380
     assert starting_cumulative_azimuth(provider, 385, 100, absolute_mode=False) == 375
+
+
+def test_cli_uses_device_site_limits_and_motion_session(
+    scoped_sites, monkeypatch, tmp_path
+):
+    import json
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from device import plant_limits
+    from device.scope_state import scope_path
+    from scripts.trajectory import track as cli
+
+    _, path = scoped_sites
+    path.write_text(json.dumps(dict(yaw_offset_deg=0)))
+    monkeypatch.setattr(plant_limits, "_LIMITS_JSON", str(tmp_path / "limits.json"))
+    monkeypatch.setattr(plant_limits, "_STATE_JSON", str(tmp_path / "state.json"))
+    limits_path = scope_path(plant_limits._LIMITS_JSON, 41)
+    limits_path.write_text(
+        json.dumps(dict(ccw_hard_stop_cum_deg=-130, cw_hard_stop_cum_deg=130))
+    )
+    expected_state = scope_path(plant_limits._STATE_JSON, 41)
+
+    @contextmanager
+    def motion_session(client, enabled):
+        assert enabled and client.device == 41
+        actions.append("begin")
+        try:
+            yield
+        finally:
+            actions.append("end")
+
+    def provider(path, frame):
+        p = _Aircraft(frame)
+        p.header = {}
+        return p
+
+    def track(client, p, **options):
+        assert p.mount_frame.site.lat_deg == 35
+        assert options["absolute_mode"]
+        assert options["az_limits"].cw_hard_stop_cum_deg == 130
+        assert options["az_tracker"]._path == str(expected_state)
+        actions.append("track")
+        return SimpleNamespace(
+            ok=True,
+            ticks=1,
+            elapsed_s=0.5,
+            exit_reason="end_of_track",
+            errors=[],
+            az_err_rms=0,
+            az_err_peak=0,
+            el_err_rms=0,
+            el_err_peak=0,
+            sat_az_ticks=0,
+            sat_el_ticks=0,
+            acquisition_error_deg=None,
+        )
+
+    actions = []
+    monkeypatch.setattr(
+        cli,
+        "time",
+        SimpleNamespace(
+            time=lambda: 100.0, strftime=lambda *a: "", localtime=lambda *a: 0
+        ),
+    )
+    monkeypatch.setattr(cli, "motion_session", motion_session)
+    monkeypatch.setattr(cli, "JsonlECEFProvider", provider)
+    monkeypatch.setattr(cli, "measure_altaz_timed", lambda cli, loc: (40, 30, 100))
+    monkeypatch.setattr(cli, "track", track)
+    # The fake provider uses an existing path, never accesses the network.
+    assert (
+        cli.main([str(path), "--device", "41", "--absolute", "--no-position-log"]) == 0
+    )
+    assert actions == ["begin", "track", "end"]
