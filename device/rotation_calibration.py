@@ -1152,8 +1152,7 @@ class CalibrationSession:
         self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
-        self._stop_evt.set()
-        self._queue.put(_Command("cancel"))
+        self.cancel()
         if self._thread is not None:
             self._thread.join(timeout=timeout)
 
@@ -1274,6 +1273,8 @@ class CalibrationSession:
         self._queue.put(_Command("commit"))
 
     def cancel(self) -> None:
+        # Wake a move in progress as well as an idle queue consumer.
+        self._stop_evt.set()
         self._queue.put(_Command("cancel"))
 
     # ---------- worker thread ----------
@@ -1282,6 +1283,8 @@ class CalibrationSession:
         cli = None
         try:
             cli = self._connect_mount()
+            if self._stop_evt.is_set():
+                return
             self._set_phase("slewing")
             self._slew_to_target(cli, 0)
             if self._stop_evt.is_set():
@@ -1293,25 +1296,19 @@ class CalibrationSession:
                 self._errors.append(f"worker crashed: {exc}")
                 self._phase = "error"
         finally:
-            # Best-effort stop of any lingering motion.
+            if self._stop_evt.is_set():
+                with self._lock:
+                    if self._phase not in ("committed", "error"):
+                        self._phase = "cancelled"
             if cli is not None and not self.dry_run:
-                # Skip the raw stop while the sun-safety emergency jog is
-                # executing: it would cancel the jog-away and strand the
-                # mount inside the cone. The jog's firmware dur_sec bounds
-                # the motion, so skipping cannot leave the motor running.
-                from device.sun_safety import sun_safety_jog_in_progress
+                from device.velocity_controller import MotionCommandError, stop_motion
 
-                if sun_safety_jog_in_progress(self.telescope_id):
-                    logger.warning(
-                        "session-exit motor stop skipped: sun-safety jog in progress"
-                    )
-                else:
-                    try:
-                        cli.method_sync(
-                            "scope_speed_move", {"speed": 0, "angle": 0, "dur_sec": 0}
-                        )
-                    except Exception:
-                        pass
+                try:
+                    stop_motion(cli, telescope_id=self.telescope_id, dur_sec=0)
+                except MotionCommandError as exc:
+                    with self._lock:
+                        self._errors.append(str(exc))
+                        self._phase = "error"
 
     def _connect_mount(self):
         # In-process when this telescope is registered+connected here (skips
@@ -1328,12 +1325,16 @@ class CalibrationSession:
             return cli
         try:
             from device.velocity_controller import (
+                MotionCancelled,
                 ensure_scenery_mode,
                 set_tracking,
             )
 
-            ensure_scenery_mode(cli)
-            set_tracking(cli, False)
+            ensure_scenery_mode(cli, stop_signal=self._stop_evt)
+            if not self._stop_evt.is_set():
+                set_tracking(cli, False)
+        except MotionCancelled:
+            return cli
         except Exception as exc:
             with self._lock:
                 self._errors.append(f"scenery/tracking setup: {exc}")
@@ -1439,7 +1440,7 @@ class CalibrationSession:
             return
 
         try:
-            from device.velocity_controller import move_to_ff
+            from device.velocity_controller import MotionCancelled, move_to_ff
 
             loc = EarthLocation.from_geodetic(0, 0, 0)
             cur_el = self._encoder_el if self._encoder_el is not None else target_el
@@ -1453,10 +1454,13 @@ class CalibrationSession:
                 loc=loc,
                 tag="[calibrate_web]",
                 arrive_tolerance_deg=ARRIVE_TOL_NUDGE_DEG,
+                stop_signal=self._stop_evt,
             )
             with self._lock:
                 self._encoder_az = new_az
                 self._encoder_el = new_el
+        except MotionCancelled:
+            return
         except Exception as exc:
             with self._lock:
                 self._errors.append(f"nudge move_to_ff failed: {exc}")
@@ -1750,8 +1754,7 @@ class CalibrationSession:
         from device.sun_safety import is_sun_safe as _is_sun_safe, monitor_options
 
         sun_safe, sun_reason = _is_sun_safe(
-            float(true_az) % 360.0,
-            float(true_el), **monitor_options(self.telescope_id)
+            float(true_az) % 360.0, float(true_el), **monitor_options(self.telescope_id)
         )
         if sun_safe and ts.kind == TargetKind.PLATESOLVE:
             # The seed is sent to the mount as an encoder target, so with a
@@ -1767,7 +1770,8 @@ class CalibrationSession:
             )
             sun_safe, sun_reason = _is_sun_safe(
                 float(seed_sky_az) % 360.0,
-                float(seed_sky_el), **monitor_options(self.telescope_id)
+                float(seed_sky_el),
+                **monitor_options(self.telescope_id),
             )
         if not sun_safe:
             with self._lock:
@@ -1831,6 +1835,8 @@ class CalibrationSession:
                 self._phase = "error"
             self._stop_evt.set()
             return
+        if self._stop_evt.is_set():
+            return
         if motion is not None:
             prov_az, prov_el, land_az_cum = provider_target
             try:
@@ -1839,8 +1845,8 @@ class CalibrationSession:
                 with self._lock:
                     self._errors.append(f"motion set_target failed: {exc}")
                 return
-            deadline = time.time() + 30.0
-            while time.time() < deadline and not self._stop_evt.is_set():
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not self._stop_evt.is_set():
                 try:
                     # is_settled alone can still be true from the ticks
                     # before the new target, so also require the mount to
@@ -1851,7 +1857,11 @@ class CalibrationSession:
                         break
                 except Exception:
                     break
-                time.sleep(0.25)
+                self._stop_evt.wait(0.25)
+            if self._stop_evt.is_set():
+                # A raw stop alone would be undone on the next servo tick.
+                motion.stop()
+                return
             try:
                 st = motion.status()
                 if st.cur_cum_az_deg is not None and st.cur_el_deg is not None:
@@ -1863,7 +1873,7 @@ class CalibrationSession:
             return
 
         try:
-            from device.velocity_controller import move_to_ff
+            from device.velocity_controller import MotionCancelled, move_to_ff
 
             loc = EarthLocation.from_geodetic(0, 0, 0)
             cur_el, cur_az = self._read_encoder_nonfatal(cli)
@@ -1878,10 +1888,13 @@ class CalibrationSession:
                 loc=loc,
                 tag="[calibrate_web]",
                 arrive_tolerance_deg=ARRIVE_TOL_SLEW_DEG,
+                stop_signal=self._stop_evt,
             )
             with self._lock:
                 self._encoder_az = new_az
                 self._encoder_el = new_el
+        except MotionCancelled:
+            return
         except Exception as exc:
             with self._lock:
                 self._errors.append(f"slew to {ts.label} failed: {exc}")
@@ -1936,6 +1949,7 @@ class CalibrationSession:
                     float(cur_el),
                     float(pred_az_wrapped),
                     float(pred_el),
+                    telescope_id=self.telescope_id,
                 )
                 if not ok:
                     break
@@ -1970,7 +1984,7 @@ class CalibrationSession:
         Returns ``None`` when the needed status fields are not available
         (no tick yet, within ``DELEGATE_FIRST_TICK_WAIT_S``).
         """
-        deadline = time.time() + self.DELEGATE_FIRST_TICK_WAIT_S
+        deadline = time.monotonic() + self.DELEGATE_FIRST_TICK_WAIT_S
         while True:
             try:
                 st = motion.status()
@@ -1987,9 +2001,9 @@ class CalibrationSession:
                         )
             except Exception:  # noqa: BLE001 — treat as "no status yet"
                 pass
-            if time.time() >= deadline or self._stop_evt.is_set():
+            if time.monotonic() >= deadline or self._stop_evt.is_set():
                 return None
-            time.sleep(0.1)
+            self._stop_evt.wait(0.1)
 
     @staticmethod
     def _delegate_near(

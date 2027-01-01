@@ -105,6 +105,7 @@ def _install_fakes(monkeypatch, cli: _FakeCli, *, neutralise_sun=False):
         loc,
         tag="",
         arrive_tolerance_deg=0.3,
+        stop_signal=None,
     ):
         # Teleport the fake mount to the requested target, mimicking
         # perfect convergence.
@@ -115,7 +116,7 @@ def _install_fakes(monkeypatch, cli: _FakeCli, *, neutralise_sun=False):
     def fake_measure_altaz_timed(client, loc):
         return float(client.encoder_el), float(client.encoder_az), time.time()
 
-    def fake_ensure_scenery_mode(client):
+    def fake_ensure_scenery_mode(client, *, stop_signal=None):
         return None
 
     def fake_set_tracking(client, enabled):
@@ -1320,3 +1321,48 @@ def test_seeded_platesolve_allowed_with_identity_prior(monkeypatch, tmp_path):
     st = session.status()
     assert st.phase == "slewing", st.errors
     assert not session._stop_evt.is_set()
+
+
+def test_cancel_interrupts_direct_preslew(monkeypatch, tmp_path):
+    import threading
+
+    from device import velocity_controller as vc
+
+    site = _site()
+    cli = _FakeCli()
+    _install_fakes(monkeypatch, cli, neutralise_sun=True)
+    entered = threading.Event()
+
+    def blocked_move(client, *, stop_signal, **kw):
+        entered.set()
+        if stop_signal.wait(3):
+            raise vc.MotionCancelled("cancelled")
+        raise AssertionError("cancel did not reach the direct mover")
+
+    monkeypatch.setattr(vc, "move_to_ff", blocked_move)
+    session = CalibrationSession(
+        1, _targets(site), site, out_path=tmp_path / "cal.json"
+    )
+    monkeypatch.setattr(session, "_motion_delegate", lambda: None)
+    session.start()
+    try:
+        assert entered.wait(2)
+        session.cancel()
+        assert _wait_until(lambda: not session.is_alive(), timeout_s=1)
+        assert session.status().phase == "cancelled"
+    finally:
+        session.stop()
+
+
+def test_failed_daytime_stop_surfaces_in_status(monkeypatch, tmp_path):
+    site = _site()
+    cli = _FakeCli()
+    _install_fakes(monkeypatch, cli, neutralise_sun=True)
+    cli.method_sync = lambda *a, **kw: {"error": {"code": 203}}
+    session = CalibrationSession(
+        1, _targets(site), site, out_path=tmp_path / "cal.json"
+    )
+    session.cancel()
+    session._run()
+    assert session.status().phase == "error"
+    assert any("203" in error for error in session.status().errors)

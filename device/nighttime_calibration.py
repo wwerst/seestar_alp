@@ -1222,8 +1222,8 @@ class NighttimeAutoRunner:
         between ok and fail since the session's ``last_failed`` field
         is sticky across candidates.
         """
-        deadline = time.time() + self.per_target_solve_timeout_s
-        while not self._stop_evt.is_set() and time.time() < deadline:
+        deadline = time.monotonic() + self.per_target_solve_timeout_s
+        while not self._stop_evt.is_set() and time.monotonic() < deadline:
             st = self.session.status()
             if st.pending is None:
                 if len(st.sightings) > n_sightings_before:
@@ -1235,7 +1235,9 @@ class NighttimeAutoRunner:
                         last_failed.get("error") or last_failed.get("status") or "fail"
                     )
                 return "fail", reason
-            time.sleep(self.poll_interval_s)
+            self._stop_evt.wait(
+                min(self.poll_interval_s, max(0.0, deadline - time.monotonic()))
+            )
         if self._stop_evt.is_set():
             return "fail", "cancelled"
         # Timeout: discard the in-flight pending so the next cycle starts clean.
