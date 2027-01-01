@@ -221,13 +221,13 @@ class ScheduleMixin:
             raise ValueError("session_time_sec must be positive")
         if gain < 0:
             raise ValueError("gain must be non-negative")
-        # session_time_sec is the TOTAL across all panels. Convert to per-panel
-        # panel_time_sec, matching schedule_mosaic and the front-end. Previously
-        # start_mosaic sent the raw total, which the device consumed as the
-        # per-panel time (seestar_device.start_mosaic_item), so a 2x2 mosaic ran
-        # 4x longer than schedule_mosaic for the same arguments.
+        # Same conversion as schedule_mosaic: session_time_sec is the total, but
+        # the device treats a bare session_time_sec as per-panel time (legacy
+        # fallback), so a multi-panel mosaic would run panels-times too long.
         panels = max(1, ra_num * dec_num)
-        panel_time_sec = round(session_time_sec / panels)
+        # At least 1 s: round() would send 0 for a total under half a second
+        # per panel, and the device would then run each panel for no time.
+        panel_time_sec = max(1, round(session_time_sec / panels))
         logger.info("start_mosaic target=%s ra=%s dec=%s", target_name, ra, dec)
         return await self.action(
             "start_mosaic",

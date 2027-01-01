@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 logger = logging.getLogger("ssalp_api_client.commands.info")
 
@@ -124,27 +124,30 @@ class InfoMixin:
         return await self.method_sync("pi_get_time")
 
     async def pi_set_time(self, iso_time: str) -> dict:
-        logger.info("pi_set_time time=%s", iso_time)
-        # The firmware's pi_set_time expects a date-component OBJECT, not the
-        # raw ISO string (see device/seestar_device.py startup sequence which
-        # builds exactly this shape). Sending the bare string is rejected
-        # (code 107 "expected object param").
-        dt = datetime.fromisoformat(iso_time)
-        tz_name = getattr(dt.tzinfo, "key", None) or dt.tzname()
-        if not tz_name:
-            try:
-                import tzlocal
+        """Set the scope clock from an ISO 8601 string.
 
-                tz_name = tzlocal.get_localzone_name()
-            except Exception:
-                tz_name = "UTC"
-        date_json = {
-            "year": dt.year,
-            "mon": dt.month,
-            "day": dt.day,
-            "hour": dt.hour,
-            "min": dt.minute,
-            "sec": dt.second,
-            "time_zone": tz_name,
+        Aware times are converted to UTC; naive times are taken as UTC. The
+        firmware wants a bare object with a zone name (the same shape the
+        device's start-up sequence sends), not a list: on firmware >= 2582 the
+        app appends "verify" to list params and the scope rejects it (107).
+        """
+        logger.info("pi_set_time time=%s", iso_time)
+        text = iso_time.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            when = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid ISO 8601 time: {iso_time!r}") from exc
+        if when.tzinfo is not None:
+            when = when.astimezone(timezone.utc)
+        params = {
+            "year": when.year,
+            "mon": when.month,
+            "day": when.day,
+            "hour": when.hour,
+            "min": when.minute,
+            "sec": when.second,
+            "time_zone": "Etc/UTC",
         }
-        return await self.method_sync("pi_set_time", date_json)
+        return await self.method_sync("pi_set_time", params)
