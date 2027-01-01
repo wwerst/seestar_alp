@@ -109,6 +109,7 @@ def _travel(tid, wrapped):
     if limits is None:
         raise ValueError("mount limits unavailable")
     tracker = CumulativeAzTracker.for_telescope(tid, wrapped)
+    limits = tracker.effective_limits(limits)
     return dict(
         cumulative_az_deg=tracker.cum_az_deg if tracker.initialized else None,
         az_bounds=(limits.usable_ccw_cum_deg, limits.usable_cw_cum_deg),

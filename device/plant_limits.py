@@ -19,7 +19,7 @@ import json
 import math
 import os
 import sys
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 
 
 _LIMITS_JSON = os.path.join(os.path.dirname(__file__), "plant_limits.json")
@@ -72,7 +72,11 @@ class AzimuthLimits:
     def for_telescope(cls, telescope_id):
         from device.scope_state import limits_path
 
-        return cls.load(str(limits_path(_LIMITS_JSON, telescope_id)))
+        path = limits_path(_LIMITS_JSON, telescope_id)
+        limits = cls.load(str(path))
+        if path.exists() and limits is None:
+            raise ValueError(f"Invalid travel limits: {path.name}")
+        return limits
 
     def save(self, path: str = _LIMITS_JSON) -> None:
         # Atomic write: hard-stop limits are loaded by MountFrame on
@@ -95,8 +99,23 @@ class AzimuthLimits:
             # and the whole file is silently treated as missing.
             known = {f.name for f in fields(cls)}
             filtered = {k: v for k, v in data.items() if k in known}
-            return cls(**filtered)
-        except (OSError, json.JSONDecodeError, TypeError):
+            limits = cls(**filtered)
+            if not (
+                math.isfinite(limits.usable_ccw_cum_deg)
+                and math.isfinite(limits.usable_cw_cum_deg)
+                and limits.padding_deg >= 0
+                and limits.usable_ccw_cum_deg < limits.usable_cw_cum_deg
+                and -90 <= limits.el_usable_down_deg < limits.el_usable_up_deg <= 90
+            ):
+                return None
+            return limits
+        except (
+            OSError,
+            json.JSONDecodeError,
+            TypeError,
+            AttributeError,
+            OverflowError,
+        ):
             return None
 
 
@@ -106,9 +125,9 @@ class CumulativeAzTracker:
 
     Feed wrapped encoder readings via `update`. The cumulative output
     integrates per-sample `wrap_pm180` deltas so it survives the ±180°
-    boundary. At session start, `cum_az_deg = initial_wrapped_az` — i.e.
-    cumulative is anchored to the first reading, which corresponds to the
-    power-on home position when fed with `scope_get_horiz_coord` data.
+    boundary. A wrapped encoder reading alone cannot prove which turn
+    the physical mount occupies. Managed restores use `effective_limits`
+    to restrict motion to the intersection across every plausible turn.
     """
 
     cum_az_deg: float = 0.0
@@ -117,16 +136,51 @@ class CumulativeAzTracker:
 
     _path: str | None = field(default=None, repr=False, compare=False)
 
+    # Initial anchor stays fixed while the tracker integrates signed steps.
+    # It is recomputed from a fresh observation on each managed restore.
+    _startup_cum: float | None = field(default=None, init=False, repr=False)
+
     @classmethod
-    def for_telescope(cls, telescope_id, current_wrapped_az_deg=None):
+    def for_telescope(cls, telescope_id, current_wrapped_az_deg=None, *, limits=None):
         from device.scope_state import scope_path
 
         path = str(scope_path(_STATE_JSON, telescope_id))
         if current_wrapped_az_deg is None:
+            if limits is not None:
+                raise ValueError("Cable limits require a fresh encoder reading")
             return cls(_path=path)
-        return cls.load_or_fresh(
+        tracker = cls.load_or_fresh(
             current_wrapped_az_deg=current_wrapped_az_deg, path=path
         )
+        if limits is not None:
+            tracker.update(current_wrapped_az_deg)
+        if tracker.initialized:
+            tracker._startup_cum = tracker.cum_az_deg
+        return tracker
+
+    def effective_limits(self, limits: AzimuthLimits | None) -> AzimuthLimits | None:
+        """Restrict the session to motion safe for every possible initial turn.
+
+        A matching persisted wrapped angle cannot distinguish a power cycle
+        or unrecorded full turn. Keep the saved cumulative datum for continuity,
+        but grant only the common travel until explicitly homed (reset).
+        Include candidates up to the *hard* stops, then apply padding.
+        """
+        if limits is None or self._startup_cum is None:
+            return limits
+        start = self._startup_cum
+        low = math.ceil((limits.ccw_hard_stop_cum_deg - start) / 360)
+        high = math.floor((limits.cw_hard_stop_cum_deg - start) / 360)
+        safe = replace(
+            limits,
+            ccw_hard_stop_cum_deg=limits.ccw_hard_stop_cum_deg - 360 * low,
+            cw_hard_stop_cum_deg=limits.cw_hard_stop_cum_deg - 360 * high,
+        )
+        if low > high or not safe.contains_cum(start):
+            raise ValueError(
+                "Cable turn uncertain near hard stop. Re-home before motion."
+            )
+        return safe
 
     @property
     def initialized(self):
@@ -159,6 +213,7 @@ class CumulativeAzTracker:
         return self.cum_az_deg
 
     def reset(self, cum_az_deg: float = 0.0, wrapped_az_deg: float = 0.0) -> None:
+        self._startup_cum = None
         self.cum_az_deg = float(cum_az_deg)
         self._prev_wrapped = float(wrapped_az_deg)
         self._initialized = True
@@ -205,6 +260,8 @@ class CumulativeAzTracker:
         re-anchored to the current reading, absorbing sub-tolerance drift
         into `cum_az_deg`. ``path=None`` means ``_STATE_JSON`` at call time.
         """
+        if not math.isfinite(current_wrapped_az_deg):
+            raise ValueError("Invalid encoder reading for cable restore")
         if path is None:
             path = _STATE_JSON
         tracker = cls(_path=path)
@@ -225,7 +282,14 @@ class CumulativeAzTracker:
                     f"non-finite saved state (cum={saved_cum!r}, "
                     f"wrapped={saved_wrapped!r})"
                 )
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        except (
+            OSError,
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            OverflowError,
+        ) as exc:
             sys.stderr.write(
                 f"CumulativeAzTracker: failed to load {path}: {exc}; starting fresh.\n"
             )
