@@ -112,6 +112,10 @@ def test_calibration_reload_or_site_change_invalidates_live_frame(scoped_sites):
     assert calibrated.calibrated
     assert calibrated.site.alt_m == 147
     calibrated.check_current()
+    devices[0]["init_alt"] = 20
+    with pytest.raises(ValueError, match="recalibrate"):
+        load_session_mount_frame(41)
+    devices[0].pop("init_alt")
     devices[0]["init_lat"] = 36
     with pytest.raises(ValueError, match="changed"):
         calibrated.check_current()
@@ -153,3 +157,145 @@ def test_catalog_polls_scoped_site_and_restarts_after_relocation(
 def test_invalid_rotation_file_is_rejected(data):
     with pytest.raises(ValueError):
         MountFrame.from_calibration_data(data)
+
+
+class _Aircraft:
+    is_live = True
+    extrapolation_s = 30.0
+
+    def __init__(self, frame, az=30, rate=1, end=100):
+        self.mount_frame = frame
+        self.az = az
+        self.rate = rate
+        self.end = end
+
+    def valid_range(self):
+        return min(90.0, self.end - 10), self.end
+
+    def sample(self, t):
+        from device.reference_provider import ReferenceSample
+
+        return ReferenceSample(
+            t, self.az + self.rate * (t - 100), 40, self.rate, 0, 0, 0
+        )
+
+
+def _session(monkeypatch, tmp_path, provider, auto_slew=True):
+    from types import SimpleNamespace
+    import device.live_tracker as lt
+
+    monkeypatch.setattr(lt, "time", SimpleNamespace(time=lambda: 100.0))
+    return lt.LiveTrackSession(
+        41,
+        "live",
+        "test",
+        "test",
+        provider,
+        lt.AtomicOffsets(),
+        log_dir=tmp_path,
+        auto_slew=auto_slew,
+    )
+
+
+def test_intercept_solves_lead_with_motion_and_handoff(monkeypatch, tmp_path, frame):
+    from device.trajectory import scurve_profile_2d
+
+    session = _session(monkeypatch, tmp_path, _Aircraft(frame))
+    intercept = session._preslew_reference(0, 40)
+    assert intercept is not None
+    assert intercept.az_cum_deg > 40  # a five-second intercept would be only 35°
+    plan, _ = scurve_profile_2d(0, 40, intercept.az_cum_deg, 40, 5, 4, 12)
+    assert intercept.t_unix == pytest.approx(100 + plan.total_duration + 2.4, abs=0.05)
+
+
+def test_early_intercept_ok_but_arrival_is_stale(monkeypatch, tmp_path, frame):
+    session = _session(monkeypatch, tmp_path, _Aircraft(frame, end=76))
+    assert session._preslew_reference() is not None
+    assert session._preslew_reference(0, 40) is None
+    assert session.status().exit_reason == "pre_slew_failed"
+
+
+def test_offset_rejects_past_and_future_trim_atomically(monkeypatch, tmp_path, frame):
+    session = _session(monkeypatch, tmp_path, _Aircraft(frame))
+    previous = session.set_offsets(time_offset_s=2.0)
+    for trim in (30, -15):
+        with pytest.raises(ValueError, match="available reference"):
+            session.set_offsets(time_offset_s=trim, az_bias_deg=1.0)
+        assert session.offsets.get() == previous
+
+
+@pytest.mark.parametrize(
+    "calibrated, auto_slew", [(True, True), (False, True), (True, False)]
+)
+def test_auto_engagement_only_uses_absolute_mode_with_calibration(
+    monkeypatch, tmp_path, frame, calibrated, auto_slew
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    import device.live_tracker as lt
+    from tests.fakes.fake_mount import FakeMountClient
+
+    provider = _Aircraft(replace(frame, calibrated=calibrated))
+    session = lt.LiveTrackSession(
+        141,
+        "live",
+        "test",
+        "test",
+        provider,
+        lt.AtomicOffsets(),
+        log_dir=tmp_path,
+        auto_slew=auto_slew,
+        dry_run=True,
+    )
+    calls = []
+    monkeypatch.setattr(lt, "get_mount_client", lambda *a, **kw: FakeMountClient())
+
+    def track(*args, **kw):
+        calls.append(kw["absolute_mode"])
+        return SimpleNamespace(
+            exit_reason="end_of_track", errors=[], acquisition_error_deg=2.1
+        )
+
+    monkeypatch.setattr(lt, "track", track)
+    session._run()
+    assert calls == [calibrated and auto_slew]
+    assert session.status().acquisition_error_deg == 2.1
+
+
+def test_missing_startup_encoder_cannot_replace_turn(monkeypatch, tmp_path, frame):
+    import device.live_tracker as lt
+    from tests.fakes.fake_mount import FakeMountClient
+
+    session = lt.LiveTrackSession(
+        140,
+        "live",
+        "test",
+        "test",
+        _Aircraft(frame),
+        lt.AtomicOffsets(),
+        log_dir=tmp_path,
+    )
+    monkeypatch.setattr(lt, "get_mount_client", lambda *a, **kw: FakeMountClient())
+
+    def fail(*args, **kw):
+        raise ValueError("invalid reading")
+
+    monkeypatch.setattr(lt, "measure_altaz_timed", fail)
+    monkeypatch.setattr(
+        lt.CumulativeAzTracker,
+        "for_telescope",
+        lambda *args, **kwargs: pytest.fail("cable state accessed"),
+    )
+    session._run()
+    assert session.status().exit_reason == "cable_wrap_unverified"
+    assert "invalid reading" in session.status().errors[-1]
+
+
+def test_starting_turn_differs_between_absolute_and_relative(frame):
+    from device.reference_provider import starting_cumulative_azimuth
+
+    provider = _Aircraft(frame)
+    # Head az 20, query az 30, encoder 385. A 5° acquisition miss should
+    # survive only in the calibrated preflight, on the correct turn.
+    assert starting_cumulative_azimuth(provider, 385, 100, absolute_mode=True) == 380
+    assert starting_cumulative_azimuth(provider, 385, 100, absolute_mode=False) == 375

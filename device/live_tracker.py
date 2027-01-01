@@ -10,11 +10,10 @@ Scope:
 - `LiveTrackSession`: one active track per telescope; owns its logger,
   stop event, thread, and latest `TickInfo`.
 - `LiveTrackManager`: module-level registry keyed by telescope id.
-- `TargetCatalog`: cached-file listing + provider factory (v1). Live
-  ADS-B polling and `LiveADSBProvider` land in a follow-up.
-- `load_session_mount_frame()`: read device/mount_calibration.json once
-  per session start, fall back to identity. This is the hook a future
-  per-session calibration step will write to.
+- `TargetCatalog`: per-device file listing and live ADS-B provider factory.
+- `load_session_mount_frame()`: validate and pin the site, mount identity
+  and rotation used for the session. A missing rotation is allowed for
+  relative operation outside strict mode.
 """
 
 from __future__ import annotations
@@ -35,16 +34,19 @@ import requests
 from astropy.coordinates import EarthLocation
 
 from device.config import Config
-from device.geometry import unwrap_az_series
+from device.geometry import unwrap_az_series, wrap_pm180
 from device.mount_client import get_mount_client
-from device.plant_limits import AzimuthLimits, CumulativeAzTracker
+from device.plant_limits import AzimuthLimits, CumulativeAzTracker, pick_cum_target
 from device.reference_provider import (
     DEFAULT_EXTRAPOLATION_S,
     JsonlECEFProvider,
     ReferenceProvider,
     ReferenceSample,
+    starting_cumulative_azimuth,
 )
 from device.streaming_controller import (
+    LATENCY_S,
+    TICK_DT_S,
     OffsetSnapshot,
     TickInfo,
     _mount_azel_to_sky,
@@ -53,7 +55,9 @@ from device.streaming_controller import (
     track,
 )
 from device.target_frame import MountFrame
+from device.trajectory import scurve_profile_2d
 from device.velocity_controller import (
+    PLAN_MAX_RATE_DEGS,
     MotionCancelled,
     PositionLogger,
     ensure_scenery_mode,
@@ -263,7 +267,7 @@ def load_session_mount_frame(
         if not (
             abs(float(obs["lat_deg"]) - site.lat_deg) <= 1e-5
             and abs(float(obs["lon_deg"]) - site.lon_deg) <= 1e-5
-            and math.isfinite(alt)
+            and abs(alt - site.alt_m) <= 1.0
         ):
             raise ValueError("observer differs from calibration site; recalibrate")
 
@@ -992,9 +996,19 @@ class SessionStatus:
     err_el_deg: float | None
     tick: int
     errors: list[str] = field(default_factory=list)
+    absolute_mode: bool = False
+    acquisition_error_deg: float | None = None
+    sky_err_rms: float | None = None
+    sky_err_peak: float | None = None
 
 
 _LOG_DIR = _REPO_ROOT / "auto_level_logs"
+# Share motion and timing parameters between the intercept calculation and
+# the actual mover. A disagreement here is a systematic acquisition error.
+_ACQUISITION_PROFILE = dict(
+    v_max=PLAN_MAX_RATE_DEGS, a_max=4.0, j_max=12.0, tick_dt=TICK_DT_S
+)
+_ACQUISITION_SETTLE_S = 1.5
 
 
 class LiveTrackSession:
@@ -1035,6 +1049,12 @@ class LiveTrackSession:
         self._log_dir = Path(log_dir) if log_dir else _LOG_DIR
         self._az_limits = az_limits
         self._auto_slew_enabled = bool(auto_slew)
+        # Auto-acquisition has an absolute reference only with a saved
+        # rotation. Manual engagement preserves the operator's chosen offset.
+        self.absolute_mode = bool(
+            auto_slew and getattr(self.mount_frame, "calibrated", False)
+        )
+        self._result = None
 
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1073,6 +1093,14 @@ class LiveTrackSession:
     def status(self) -> SessionStatus:
         with self._lock:
             tick = self._last_tick
+            result_stats = dict(
+                absolute_mode=self.absolute_mode,
+                acquisition_error_deg=getattr(
+                    self._result, "acquisition_error_deg", None
+                ),
+                sky_err_rms=getattr(self._result, "sky_err_rms", None),
+                sky_err_peak=getattr(self._result, "sky_err_peak", None),
+            )
             elapsed = (time.time() - self._t_start) if self._t_start else 0.0
             if tick is None:
                 return SessionStatus(
@@ -1095,6 +1123,7 @@ class LiveTrackSession:
                     err_el_deg=None,
                     tick=0,
                     errors=list(self._errors),
+                    **result_stats,
                 )
             return SessionStatus(
                 active=self.is_alive(),
@@ -1116,7 +1145,35 @@ class LiveTrackSession:
                 err_el_deg=tick.err_el_deg,
                 tick=tick.tick,
                 errors=list(self._errors),
+                **result_stats,
             )
+
+    @property
+    def mount_frame(self) -> MountFrame | None:
+        return getattr(self._provider, "mount_frame", None) or getattr(
+            self._provider, "_mount_frame", None
+        )
+
+    def set_offsets(self, **kwargs) -> OffsetSnapshot:
+        """Reject unavailable sample times before changing any trim."""
+        if "time_offset_s" in kwargs:
+            trim = _clamp(
+                float(kwargs["time_offset_s"]),
+                -TIME_OFFSET_BOUND_S,
+                TIME_OFFSET_BOUND_S,
+            )
+            if trim != 0:
+                head, tail = self._provider.valid_range()
+                horizon = getattr(
+                    self._provider, "extrapolation_s", DEFAULT_EXTRAPOLATION_S
+                )
+                now = time.time() + LATENCY_S
+                if not head <= now + trim <= tail + horizon:
+                    raise ValueError(
+                        f"time trim outside available reference range "
+                        f"[{head - now:+.1f}, {tail + horizon - now:+.1f}] s"
+                    )
+        return self.offsets.set(**kwargs)
 
     @property
     def log_path(self) -> Path | None:
@@ -1145,12 +1202,15 @@ class LiveTrackSession:
             self._phase = "stopped"
         return True
 
-    def _preslew_reference(self) -> ReferenceSample | None:
-        """Require fresh data through the planned five-second intercept.
+    def _preslew_reference(
+        self, cur_az=None, cur_el=None, az_limits=None, az_tracker=None
+    ) -> ReferenceSample | None:
+        """Find a fresh intercept including motion, settling and prediction.
 
-        Live catalog retention is much longer than the extrapolation window.
-        Check both the reported coverage and the sample itself (a live buffer
-        with too few points can be stale even with a recent timestamp).
+        Require the existing five-second reserve before unstowing. With a
+        known start pose, solve lead = duration(target(now + lead)) plus
+        handoff time, using the same cable branch and profile as move_to_ff.
+        Stop if the solution falls outside the source's valid horizon.
         """
         try:
             start, end = self._provider.valid_range()
@@ -1158,19 +1218,65 @@ class LiveTrackSession:
                 self._provider, "extrapolation_s", DEFAULT_EXTRAPOLATION_S
             )
             now = time.time()
-            intercept = now + 5.0
-            if not all(math.isfinite(x) for x in (start, end, horizon)) or horizon < 0:
+            if (
+                not all(math.isfinite(x) for x in (start, end, horizon))
+                or start > end
+                or horizon < 0
+            ):
                 raise ValueError("invalid reference time range")
-            if not start <= intercept <= end + horizon or (
-                now > end and not getattr(self._provider, "is_live", False)
-            ):
-                raise ValueError("stale target or intercept outside reference window")
-            sample = self._provider.sample(intercept)
-            if sample.stale or not all(
-                math.isfinite(x) for x in (sample.az_cum_deg, sample.el_deg)
-            ):
-                raise ValueError("stale or invalid target at intercept")
-            return sample
+            if now > end and not getattr(self._provider, "is_live", False):
+                raise ValueError("stale target")
+
+            lower = max(0.0, start - now)
+            upper = end + horizon - now
+            lead = 5.0
+            # A bounded bisection when fixed-point iteration overshoots
+            # keeps even a fast approaching aircraft from oscillating.
+            for _ in range(20):
+                if not lower <= lead <= upper:
+                    raise ValueError(
+                        "stale target or intercept outside reference window"
+                    )
+                sample = self._provider.sample(now + lead)
+                if sample.stale or not all(
+                    math.isfinite(x) for x in (sample.az_cum_deg, sample.el_deg)
+                ):
+                    raise ValueError("stale or invalid target at intercept")
+                if cur_az is None:
+                    return sample
+                p0 = (
+                    az_tracker.cum_az_deg
+                    if az_limits is not None and az_tracker is not None
+                    else cur_az
+                )
+                dest = pick_cum_target(
+                    p0, cur_az, wrap_pm180(sample.az_cum_deg), az_limits
+                )
+                plan, _ = scurve_profile_2d(
+                    p0,
+                    cur_el,
+                    dest,
+                    max(-30.0, min(85.0, sample.el_deg)),
+                    wrap_az=False,
+                    **_ACQUISITION_PROFILE,
+                )
+                # One extra convergence tick plus the mover's 1.5 s settling
+                # delay. An already-positioned move skips both.
+                arrival = plan.total_duration
+                if arrival:
+                    arrival += TICK_DT_S + _ACQUISITION_SETTLE_S
+                predicted = arrival + LATENCY_S
+                if abs(predicted - lead) <= 0.05:
+                    return sample
+                if predicted > lead:
+                    lower = lead
+                else:
+                    upper = lead
+                if lower < predicted < upper:
+                    lead = predicted
+                else:
+                    lead = (lower + upper) / 2
+            raise ValueError("no reachable intercept before reference becomes stale")
         except Exception as exc:
             self._fail_preslew(f"pre-slew sample failed: {exc}")
             return None
@@ -1203,9 +1309,8 @@ class LiveTrackSession:
         live camera while the loop runs (a failure there is only logged).
         A failed measure, unstow, provider sample or move_to_ff, or a
         slew that does not converge, is terminal
-        (``exit_reason='pre_slew_failed'``, see ``_fail_preslew``): the
-        streaming loop would otherwise anchor to wherever the mount ended
-        up. Both the target and the straight-line path to it are checked
+        (``exit_reason='pre_slew_failed'``, see ``_fail_preslew``).
+        Both the target and the straight-line path to it are checked
         against the sun before the slew is issued.
 
         The stop event interrupts scenery setup, unstow and pre-slew
@@ -1256,11 +1361,10 @@ class LiveTrackSession:
             try:
                 az_tracker.update(cur_az_wrapped)
             except Exception as exc:
-                logger.debug("pre-slew az_tracker anchor failed: %s", exc)
+                self._fail_preslew(f"pre-slew azimuth state unavailable: {exc}")
+                return
 
-        sun_mount_frame = getattr(self._provider, "mount_frame", None)
-        if sun_mount_frame is None:
-            sun_mount_frame = getattr(self._provider, "_mount_frame", None)
+        sun_mount_frame = self.mount_frame
 
         # --- 2. Unstow if below -30° elevation (scenery mode cannot reliably
         #       command gotos from the -90° mechanical floor).
@@ -1307,6 +1411,7 @@ class LiveTrackSession:
                     cur_el_deg=cur_el,
                     loc=loc,
                     tag="[unstow]",
+                    mount_frame=sun_mount_frame,
                     stop_signal=self._stop_evt,
                     position_logger=self._position_logger,
                     az_limits=az_limits,
@@ -1345,7 +1450,7 @@ class LiveTrackSession:
             self._phase = "pre_slew"
         if self._stop_requested_during_preslew():
             return
-        first = self._preslew_reference()
+        first = self._preslew_reference(cur_az_wrapped, cur_el, az_limits, az_tracker)
         if first is None:
             return
 
@@ -1360,7 +1465,7 @@ class LiveTrackSession:
         # is the WRONG sky direction. Un-rotate mount->sky first, exactly as
         # the per-tick net in streaming_controller.track does, so the refusal
         # keys off the true sky pointing in both cases.
-        from device.sun_safety import is_sun_safe as _is_sun_safe, monitor_options
+        from device.sun_safety import is_sun_safe as _is_sun_safe, command_sun_options
 
         if sun_mount_frame is not None:
             try:
@@ -1380,7 +1485,9 @@ class LiveTrackSession:
 
         try:
             sun_safe, sun_reason = _is_sun_safe(
-                sun_check_az, sun_check_el, **monitor_options(self.telescope_id)
+                sun_check_az,
+                sun_check_el,
+                **command_sun_options(self.telescope_id, sun_mount_frame),
             )
         except Exception as exc:
             sun_safe, sun_reason = (
@@ -1434,13 +1541,16 @@ class LiveTrackSession:
                 cur_el_deg=cur_el,
                 loc=loc,
                 tag="[pre_slew]",
+                mount_frame=sun_mount_frame,
                 stop_signal=self._stop_evt,
                 position_logger=self._position_logger,
                 az_limits=az_limits,
                 az_tracker=az_tracker,
-                el_min_deg=-30.0,
+                el_min_deg=-85.0,
                 el_max_deg=85.0,
                 arrive_tolerance_deg=0.8,
+                settle_s=_ACQUISITION_SETTLE_S,
+                **_ACQUISITION_PROFILE,
             )
         except MotionCancelled:
             self._stop_requested_during_preslew()
@@ -1479,9 +1589,9 @@ class LiveTrackSession:
         """Terminal pre-slew failure (measure / unstow / sample / move_to_ff
         error, or the slew did not converge).
 
-        The streaming loop anchors its reference to wherever the mount is
-        when it starts, so tracking from a failed pre-slew can command a
-        pointing offset by an unbounded anchor. Record the failure, set
+        Relative tracking after failed acquisition would absorb an unknown
+        bias. Absolute tracking could issue immediate correction at the
+        rate limit. Record the failure, set
         ``exit_reason='pre_slew_failed'`` and the stop event so ``_run``
         does not fall through into ``track()``.
         """
@@ -1547,15 +1657,12 @@ class LiveTrackSession:
         checking returns unsafe (fail closed).
         """
         from device import sun_safety as _ss
-        from device.velocity_controller import wrap_pm180
 
         try:
             short_delta = wrap_pm180(float(target_az_wrapped) - float(cur_az_wrapped))
             d_az_options = [short_delta]
             if az_limits is not None and az_tracker is not None:
                 try:
-                    from device.plant_limits import pick_cum_target
-
                     cum0 = float(az_tracker.cum_az_deg)
                     d_az_options = [
                         pick_cum_target(
@@ -1575,7 +1682,7 @@ class LiveTrackSession:
                     _sun_check_sky_azel(mount_frame, az, el) for az, el in mount_pts
                 ]
                 ok, reason = _ss.path_is_sun_safe(
-                    sky_pts, **_ss.monitor_options(telescope_id)
+                    sky_pts, **_ss.command_sun_options(telescope_id, mount_frame)
                 )
                 if not ok:
                     return False, reason
@@ -1586,16 +1693,10 @@ class LiveTrackSession:
         return True, ""
 
     def _resolve_az_limits(self) -> AzimuthLimits | None:
-        """Session cable-wrap limits: the caller-supplied ones, else the
-        persisted plant limits. Returns None if neither is available (the CLI
-        prints the same warning — cable-wrap enforcement is simply off)."""
+        """Never downgrade an invalid configured limit to unbounded motion."""
         if self._az_limits is not None:
             return self._az_limits
-        try:
-            return AzimuthLimits.for_telescope(self.telescope_id)
-        except Exception as exc:
-            logger.debug("AzimuthLimits.load() failed: %s", exc)
-            return None
+        return AzimuthLimits.for_telescope(self.telescope_id)
 
     def pre_check_feasibility(self) -> "Any":  # noqa: F821 (PreCheckResult)
         """Frame-independent pre-launch feasibility gate.
@@ -1647,19 +1748,12 @@ class LiveTrackSession:
         try:
             _cur_el, cur_az_wrapped, _fw_t = measure_altaz_timed(cli, loc)
             cur_cum_az = tracker.update(cur_az_wrapped)
-            # pre_check anchors the walk at the trajectory's FIRST sample,
-            # but track() will anchor at the sample nearest NOW. Translate
-            # the starting datum so "now" maps to the measured cur_cum_az —
-            # otherwise a provider whose valid range starts in the past
-            # (live ADS-B buffers) is evaluated at a shifted datum. The
-            # already-elapsed portion of the walk is then merely
-            # conservative (it is never driven).
-            t0, _t1 = self._provider.valid_range()
-            az_cum_start = self._provider.sample(t0).az_cum_deg
-            az_cum_now = self._provider.sample(
-                min(max(time.time(), t0), _t1)
-            ).az_cum_deg
-            starting_cum = cur_cum_az - (az_cum_now - az_cum_start)
+            starting_cum = starting_cumulative_azimuth(
+                self._provider,
+                cur_cum_az,
+                time.time() + LATENCY_S,
+                absolute_mode=self.absolute_mode,
+            )
             pre = pre_check(
                 self._provider,
                 az_limits=az_limits,
@@ -1700,16 +1794,25 @@ class LiveTrackSession:
         return False
 
     def _run(self) -> None:
-        # In-process when this telescope is registered+connected here (skips
-        # the per-tick localhost HTTP round-trip in the FF/FB servo loop);
-        # HTTP fallback otherwise. Behaviour-identical — see
-        # device.mount_client.
-        cli = get_mount_client(
-            self.telescope_id,
-            host=self._alpaca_host,
-            port=self._alpaca_port,
-        )
-        site = build_site()
+        from device.mount_client import motion_session
+
+        try:
+            cli = get_mount_client(
+                self.telescope_id, host=self._alpaca_host, port=self._alpaca_port
+            )
+            with motion_session(cli, enabled=not self.dry_run):
+                self._run_owned(cli)
+        except Exception as exc:
+            with self._lock:
+                self._errors.append(f"tracking session failed: {exc}")
+                self._exit_reason = "session_error"
+                self._phase = "error"
+
+    def _run_owned(self, cli) -> None:
+        frame = self.mount_frame
+        if frame is not None:
+            frame.check_current()
+        site = frame.site if frame is not None else build_site()
         loc = EarthLocation.from_geodetic(
             lon=site.lon_deg,
             lat=site.lat_deg,
@@ -1729,6 +1832,7 @@ class LiveTrackSession:
                 target_kind=self.target_kind,
                 target_id=self.target_id,
                 target_display_name=self.target_display_name,
+                absolute_mode=self.absolute_mode,
                 dry_run=self.dry_run,
             )
         except Exception as exc:
@@ -1736,36 +1840,30 @@ class LiveTrackSession:
                 self._errors.append(f"PositionLogger start failed: {exc}")
             self._position_logger = None
 
-        # Resolve cable-wrap limits once; the pre-slew and the streaming loop
-        # both enforce the same hard stops.
-        az_limits = self._resolve_az_limits()
-
         try:
-            tracker: CumulativeAzTracker | None = None
-            # Restore the persisted cable-wrap (cumulative az) state. The
-            # loader needs the current wrapped encoder az to decide whether
-            # the saved state still applies (no power-cycle since), so read
-            # it first. On failure keep the fresh-tracker fallback, but say
-            # so: track() will save the fresh state over the file on exit.
+            # Never overwrite a saved turn after a failed startup read.
+            # Limit travel to what every plausible current turn can permit.
             try:
+                az_limits = self._resolve_az_limits()
                 _el_now, az_now_wrapped, _ = measure_altaz_timed(cli, loc)
                 tracker = CumulativeAzTracker.for_telescope(
-                    self.telescope_id, az_now_wrapped
+                    self.telescope_id, az_now_wrapped, limits=az_limits
                 )
+                az_limits = tracker.effective_limits(az_limits)
             except Exception as exc:
-                logger.warning(
-                    "could not load persisted cable-wrap state (%s); starting "
-                    "a fresh cumulative-az tracker, which will be saved over "
-                    "the state file when the session ends",
-                    exc,
-                )
-                tracker = CumulativeAzTracker.for_telescope(self.telescope_id)
+                with self._lock:
+                    self._errors.append(f"cable-wrap state unavailable: {exc}")
+                    self._exit_reason = "cable_wrap_unverified"
+                    self._phase = "refused"
+                self._stop_evt.set()
+                return
 
-            if self._auto_slew_enabled and not self.dry_run:
-                if self._stop_evt.is_set():
-                    pass
-                else:
-                    self._auto_slew(cli, loc, az_limits=az_limits, az_tracker=tracker)
+            if (
+                self._auto_slew_enabled
+                and not self.dry_run
+                and not self._stop_evt.is_set()
+            ):
+                self._auto_slew(cli, loc, az_limits=az_limits, az_tracker=tracker)
 
             # A terminal pre-slew outcome (e.g. sun refusal) has already set
             # exit_reason/phase; do not fall through into track() and clobber
@@ -1800,6 +1898,7 @@ class LiveTrackSession:
                 result = track(
                     cli,
                     self._provider,
+                    absolute_mode=self.absolute_mode,
                     az_limits=az_limits,
                     az_tracker=tracker,
                     position_logger=self._position_logger,
@@ -1815,12 +1914,11 @@ class LiveTrackSession:
                     self._phase = "error"
             else:
                 with self._lock:
+                    self._result = result
                     self._exit_reason = result.exit_reason
                     if result.errors:
                         self._errors.extend(result.errors)
-                    self._phase = (
-                        "error" if result.exit_reason == "mount_error" else "done"
-                    )
+                    self._phase = "error" if not getattr(result, "ok", True) else "done"
         finally:
             if self._position_logger is not None:
                 try:
@@ -1981,7 +2079,7 @@ class LiveTrackManager:
         s = self.get(telescope_id)
         if s is None:
             return None
-        return s.offsets.set(**kwargs)
+        return s.set_offsets(**kwargs)
 
     def reset_offsets(
         self,

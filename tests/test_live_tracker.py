@@ -970,8 +970,11 @@ def test_pre_check_feasibility_ignores_cable_wrap(tmp_path):
     az_cum only reconciles with the mount's cumulative encoder budget once
     the runtime anchor offset is applied. (Before the fix this produced a
     false 400.)"""
+    from device.plant_limits import AzimuthLimits
+
     session = LiveTrackSession(
         telescope_id=170,
+        az_limits=AzimuthLimits(-450, 450),
         target_kind="file",
         target_id="wound",
         target_display_name="Wound",
@@ -981,8 +984,8 @@ def test_pre_check_feasibility_ignores_cable_wrap(tmp_path):
         auto_slew=False,
         log_dir=tmp_path / "logs",
     )
-    # Sanity: real cable limits are on disk, so the *old* behavior would have
-    # compared az_cum=100000 against them and rejected.
+    # This simulated scope has its own explicit cable limits. Comparing
+    # raw az_cum=100000 to those limits would incorrectly reject it.
     assert session._resolve_az_limits() is not None
     pre = session.pre_check_feasibility()
     assert pre.feasible is True
@@ -1455,7 +1458,8 @@ class _FixedAzElProvider:
 
     def __init__(self, t0: float, az_cum_deg: float, el_deg: float):
         self._t0 = t0
-        self._t1 = t0 + 15.0
+        # Cover the 80° test slew including the handoff to streaming.
+        self._t1 = t0 + 30.0
         self._az = float(az_cum_deg)
         self._el = float(el_deg)
 

@@ -69,6 +69,28 @@ class ReferenceProvider(Protocol):
         ...
 
 
+def starting_cumulative_azimuth(
+    provider: ReferenceProvider,
+    cur_cum_az: float,
+    query_time: float,
+    *,
+    absolute_mode: bool,
+) -> float:
+    """Map the first reference point to the encoder turn used at engagement.
+
+    The preflight walk begins at the first provider time. Engagement can be
+    much later, so use the actual engagement sample to choose the offset.
+    """
+    start, _ = provider.valid_range()
+    reference = provider.sample(max(query_time, start))
+    if reference.stale:
+        raise ValueError("stale reference at engagement")
+    shift = cur_cum_az - reference.az_cum_deg
+    if absolute_mode:
+        shift = 360.0 * round(shift / 360.0)
+    return provider.sample(start).az_cum_deg + shift
+
+
 class JsonlECEFProvider:
     """Provider backed by a pre-recorded ECEF JSONL file.
 
