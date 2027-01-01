@@ -1420,6 +1420,31 @@ def test_24_two_devices_respond_to_method_sync(two_device_federation):
         )
 
 
+def test_mount_transport_matches_alpaca_over_simulator_socket(two_device_federation):
+    """Exercise the new client against the real device reader and concurrent RPCs."""
+    from device.mount_client import InProcessMount, get_mount_client
+
+    client = get_mount_client(1, force_http=False)
+    assert isinstance(client, InProcessMount)
+    methods = ("scope_get_equ_coord", "get_setting")
+    expected = {}
+    for method in methods:
+        response = two_device_federation["alpaca_action"](
+            1, "method_sync", {"method": method}
+        )
+        assert response.json["ErrorNumber"] == 0
+        expected[method] = response.json["Value"]["result"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        requests = methods * 4
+        replies = list(pool.map(client.method_sync, requests))
+
+    assert len({reply["id"] for reply in replies}) == len(requests)
+    for method, reply in zip(requests, replies, strict=True):
+        assert reply["method"] == method
+        assert reply["result"] == expected[method]
+
+
 def test_25_two_devices_have_independent_simulator_state(two_device_federation):
     """Commands to device 1 and device 2 reach independent simulators."""
     alpaca_action = two_device_federation["alpaca_action"]
