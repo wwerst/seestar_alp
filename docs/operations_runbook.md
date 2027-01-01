@@ -1,5 +1,11 @@
 # Operations runbook — Seestar S50 (seestar_alp fork)
 
+> **Safety warning**
+> Avoid daylight motion and unattended operation until supervised hardware
+> validation is complete. Tests check command ordering and predicted travel.
+> Real optical paths and stopping distances remain unverified. A stationary
+> mount inside the solar cone can still suffer optical damage.
+
 A concise field guide for running the mount: what the process is, how to set up
 a site, how to calibrate at dusk and at night, how to track aircraft, and how
 to react when the telescope's wifi uplink saturates. Every route, UI label, and
@@ -15,42 +21,54 @@ The whole stack runs in **one process** (`root_app.py`) as **four runners**:
 |---|---|---|---|
 | ALP device server | `DeviceMain` (`device/app.py`) | TCP `Config.port` (default **5555**) | Alpaca/Falcon device API; owns the RPC socket to the mount firmware. |
 | Front UI | `FrontMain` (`front/app.py`) | TCP `Config.uiport` (default **5432**) | The web UI you point a browser at. |
-| LiveTracker service | `LiveTrackerMain` (`device/live_tracker_service.py`) | no socket | Always-on background service: loads the live-track manager + target catalog (both lazy) and starts the **sun-safety monitor**. |
+| LiveTracker service | `LiveTrackerMain` (`device/live_tracker_service.py`) | no socket | Always-on background service: loads the live-track manager + target catalog (both lazy) and starts a **sun-safety monitor per telescope**. |
 | Imaging web server | inline Flask/waitress in `root_app.py` | TCP `Config.imgport` (default **7556**) | Serves the MJPEG video (`/<dev>/vid`), the SSE status/event streams. |
 
 The mount firmware itself exposes three telescope-side TCP ports over wifi:
 **4700** (RPC/commands), **4800** (raw preview/stack frames), **4554** (RTSP
 H.264 video). All three share the telescope's single wifi uplink — see §6.
 
-**Motion sessions.** Anything that drives the mount runs as a *session* object
-with its own worker thread, started/stopped through a per-feature manager:
-live tracking (`device/live_tracker.py`), rotation calibration
+**Motion sessions.** Feature managers coordinate sessions with their own
+worker threads. These include live tracking (`device/live_tracker.py`), rotation calibration
 (`device/rotation_calibration.py`), calibrate-motion
 (`device/calibrate_motion.py`), nighttime calibration
 (`device/nighttime_calibration.py`, including its hands-free auto-runner), and
 the sky-visibility mapper (`device/visibility_mapper.py`, which slews between
 sample cells). Only one should own the mount at a time.
 
-**Sun-safety watchdog.** `SunSafetyMonitor` (`device/sun_safety.py`) is an
-always-on daemon started once by the LiveTracker runner. It senses the mount's
-sky pointing from the raw motor encoder (`scope_get_horiz_coord`, so it stays
-sighted even before plate-solve alignment). When the sun is above
-`alt_threshold_deg` and the optical axis enters the sun cone it: sets an
-emergency lockout, **jogs the mount away first**, then aborts every active
-session (`_abort_active_sessions` fans out a stop to all managers above),
-waits, and clears the lockout. The S50 has no solar filter, so this is a
-hard-safety system, not a convenience.
+**Motion transport.** The live tracker, rotation calibration and calibration
+motion sessions use `get_mount_client`. For a connected local telescope on
+the configured Alpaca port, they can call the device directly. Those calls
+skip HTTP logging and the `action_*` user hooks. To restore HTTP, set
+`force_http = true` in `[mount_client]`, reload configuration and restart
+the session. Other endpoints always use HTTP. Both paths use the same
+`servo_tick` control math. The transport change leaves the tick rate unchanged.
 
-**Where the always-on "MountService" is headed.** Today mount ownership is
-*split*: the device server owns the RPC socket, the LiveTracker runner owns the
-sun-safety monitor, and each feature spins up its own session that drives the
-mount directly. Coordinating them is why the watchdog has to fan a stop out to
-six managers (`_abort_active_sessions`). The direction is to consolidate that
-behind a **single always-on MountService** that owns the mount and arbitrates
-motion + safety centrally, so sessions request motion from one authority
-instead of each grabbing the mount and being torn down by callbacks. The
-sun-safety monitor — already always-on and already the sole authority allowed
-to move during an emergency jog — is the seed of that service.
+**Sun-safety watchdog.** Each telescope has an independent monitor. When
+the Sun is above the activation threshold the monitor reads the encoder
+on the local device and rotates the Sun into that mount's calibrated frame.
+A missing calibration, invalid site, invalid reading or expired observation
+blocks new movement. Loss of a previously valid reading triggers a stop.
+Zero-speed stops remain available except during a bounded emergency jog.
+
+On a trip the device invalidates outstanding commands, cancels its schedule,
+requests an active goto stop and checks the entire predicted escape against
+solar separation, elevation and cable limits. Unknown cable position permits
+only vertical escape. After a jog the monitor measures again before deciding
+whether to try another direction. It attempts at most three jogs. If escape
+cannot be verified it requests a stop and shows an alarm. **Check the mount
+immediately.** Dismissing a banner leaves the lockout in place. The monitor
+must verify safe pointing before restoring control.
+
+**Motion ownership.** The physical writer checks its generation under the
+same lock used to change ownership. Local sessions and scheduled workers
+carry the generation from admission. A stop invalidates prior work, even if
+it was waiting for reconnect. An unconfirmed goto may stay busy pending a
+terminal event or an explicit force stop. Check actual mount state before
+intervening. `MotionAuthority` is an incremental step toward the
+[central service](../plans/mountservice_migration.md). Feature managers
+still own session lifetimes and HTTP callers cannot recall commands already
+accepted by the firmware.
 
 ---
 
@@ -64,16 +82,27 @@ lat = 37.12      # decimal degrees; set to 0 to guess from IP address
 long = -123.45   # decimal degrees; set to 0 to guess from IP address
 ```
 
-The sun-safety monitor reads these (`Config.init_lat` / `Config.init_long`).
+The monitor uses each telescope's startup location when available. Before
+startup it uses `init_lat` and `init_long` on that `[[seestars]]` entry if
+configured, otherwise the installation defaults above. Verify the actual
+observer location before use. An unset site (`0,0`) blocks protected goto
+and jog requests. Initial calibration without a verified frame requires
+conditions below the activation threshold.
 
-> **FAIL-CLOSED SAFETY NOTE.** If lat/long are left at `0,0` (Null Island), the
-> monitor **cannot compute the sun's position** and logs
-> `SUN SAFETY BLIND: observer location is not set (lat/long = 0,0) ... NOT
-> protecting the mount`. It then **fails closed**: the `is_sun_safe`
-> pre-flight checks refuse mount motion rather than risk pointing at an
-> unknown-position sun. In other words, an unset site does not silently
-> disable protection — it blocks motion. Always set a real site before daytime
-> or dusk work.
+**Device identity and state.** Set a unique, stable `state_id` per telescope
+in `[[seestars]]` before calibration. Otherwise the configured hostname or IP
+address identifies the mount. A reassigned IP can associate data with the
+wrong hardware. Changing the identifier creates a new namespace. Back up
+the prior files and verify the cable datum after a power cycle.
+
+The web service keys `mount_calibration.<key>.json` and
+`plant_limits_state.<key>.json` by this identity. An optional
+`plant_limits.<key>.json` overrides the installation limits. To print the
+key for device 1 from the project root, run
+`python -c "from device.scope_state import scope_key; print(scope_key(1))"`.
+An existing single-device legacy file stays in use with a sibling `.owner`
+marker. With multiple telescopes the service leaves unmarked legacy data
+unassigned. Verify the physical mount before migrating any file.
 
 The `[sun_avoidance]` section tunes the guard (all optional):
 `enabled`, `min_separation_deg` (default 30°), `alt_threshold_deg`
@@ -87,8 +116,11 @@ The `[sun_avoidance]` section tunes the guard (all optional):
 Route: **`/{telescope_id}/calibrate_rotation`** (e.g. `/1/calibrate_rotation`;
 there is a "Calibrate Mount →" link from the Live Tracker page).
 
-At dusk the sky is too bright to plate-solve but ground beacons are lit and
-crisp, so calibrate against **FAA obstruction landmarks**:
+For a supervised calibration with **FAA obstruction landmarks**, first
+confirm a valid site and that protected motion is available. Held jog controls
+renew every 250 ms. After a second without renewal the session expires and
+requests a stop. Reload the page to start a new session. A command already
+accepted by firmware can run for the rest of its one-second lifetime.
 
 1. Pick the **`☀️ Daytime (FAA landmarks)`** mode button.
 2. Use the **unified target picker** — the page states it accepts *"any
@@ -117,10 +149,8 @@ landmarks.
 Same page, **`🌙 Nighttime (plate solve)`** mode. Once it's dark enough to
 solve fields:
 
-- Press **`🤖 Auto-calibrate (3 sightings)`** (`#cal-night-auto`). This runs the
-  hands-free `NighttimeAutoRunner`: it slews the mount to a spread of sky
-  waypoints, captures and **plate-solves each field on the Seestar's onboard
-  solver**, and fits the same 3-DOF mount rotation as the daytime workflow.
+- Start the interactive nighttime session before choosing **Auto-calibrate**.
+  Only the current session may delegate. A competing tracker blocks startup.
 - The header reads **`Sightings: 0/3`** — it needs
   `MIN_SIGHTINGS_FOR_APPLY = 3` solved points before it will apply a solution
   (the 3-DOF fit is ill-conditioned below three).
@@ -128,7 +158,7 @@ solve fields:
   refraction in the AltAz transform (`device/nighttime_calibration.py`),
   which matters increasingly below ~60° elevation. The auto-runner keeps
   sightings above `MIN_SIGHTING_ALTITUDE_DEG = 10°`.
-- You can also press **`📷 Capture sighting`** (`#cal-night-capture`) to add
+- Press **`📷 Capture sighting`** (`#cal-night-capture`) to add
   points manually.
 
 ---
@@ -195,8 +225,9 @@ commands. If RPC latency is fine, the uplink is not your problem.
 
 ### 6b. Stream-quality knobs (`Stream quality` card)
 
-Two sliders, backed by `GET`/`POST /api/{id}/stream_quality` and persisted to
-the **`[stream_quality]`** section of `config.toml`:
+The sliders use `GET` and `POST /api/{id}/stream_quality`. Settings
+persist in `[stream_quality_<key>]` for that telescope. The shared
+`[stream_quality]` table supplies defaults for scopes without overrides.
 
 - **FPS** — `max_stream_fps`: cap on frames/s served to the browser
   (`0` = uncapped, the default).

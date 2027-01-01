@@ -1,33 +1,14 @@
-"""Top-level LiveTracker / sun-safety service wired into `root_app.py`.
-
-`LiveTrackerMain` is the fourth `AppRunner`-compatible entry point in
-the process (alongside `DeviceMain`, `FrontMain`, and the imaging
-Flask server). At boot it:
-
-- Instantiates the `LiveTrackManager` singleton (cheap — no threads).
-- Instantiates the `TargetCatalog` with `live_enabled=True` (cheap —
-  the adsb.fi poller is deferred to the first `list_live()` call).
-- Starts a `SunSafetyMonitor` whose altaz_reader senses the mount's
-  pointing from the raw motor encoder (`scope_get_horiz_coord` via
-  AlpacaClient — stays sighted during daytime, pre-alignment work),
-  and whose jog_command bypasses the lockout-aware `speed_move`
-  wrapper by hitting `cli.method_sync('scope_speed_move', ...)`
-  directly.
-
-The goal: the tracker infrastructure is always loaded so the
-sun-safety guard is authoritative, but it stays quiescent (no
-outbound traffic, no mount commands) until the user actually opens
-the live-tracker UI or runs a calibration.
-"""
+"""Run an independent calibrated solar watchdog for each configured telescope."""
 
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import Optional
 
 from device import live_tracker as _lt
 from device import sun_safety as _ss
-from device.config import Config
+from device.config import Config, ConfigError
 
 
 logger = logging.getLogger(__name__)
@@ -37,105 +18,152 @@ class LiveTrackerMain:
     """AppRunner-compatible wrapper for the live-tracker service."""
 
     def __init__(self) -> None:
-        self._monitor: Optional[_ss.SunSafetyMonitor] = None
+        self._monitors: dict[int, _ss.SunSafetyMonitor] = {}
 
     # ---------- lifecycle ----------
 
     def start(self) -> None:
-        Config.load_toml()
+        try:
+            Config.load_toml()
+        except ConfigError as e:
+            # config.toml is unparseable. Keep the last-good (or import-time)
+            # config and still start: the sun-safety monitor must not be
+            # skipped because of a config typo.
+            logger.error("Using last-good config; config.toml is invalid.\n%s", e)
 
         # Touch the lazy singletons so their state is ready when the
         # Front hits them. Neither call starts a thread.
         _lt.get_manager()
         _lt.get_catalog()
 
-        if not getattr(Config, "sun_avoidance_enabled", True):
-            logger.info("sun_avoidance disabled in config — monitor NOT started")
-            return
+        self._configure()
 
-        self._monitor = _ss.SunSafetyMonitor(
-            altaz_reader=_make_altaz_reader(),
-            jog_command=_make_jog_command(),
-            abort_active=_abort_active_sessions,
-            jog_telescope_id=_primary_telescope_id(),
-            lat_deg=Config.init_lat,
-            lon_deg=Config.init_long,
+    def reload(self):
+        try:
+            Config.load_toml()
+        except ConfigError as e:
+            logger.error("Ignoring invalid config: %s", e)
+            return
+        self._configure()
+
+    def _configure(self):
+        options = dict(
             min_separation_deg=Config.sun_avoidance_min_sep_deg,
             alt_threshold_deg=Config.sun_avoidance_alt_threshold_deg,
             jog_speed=Config.sun_avoidance_jog_speed,
             jog_duration_s=Config.sun_avoidance_jog_duration_s,
             enabled=Config.sun_avoidance_enabled,
         )
-        _ss.set_sun_monitor(self._monitor)
-        self._monitor.start()
-
-    def reload(self) -> None:
-        """Picked up by root_app's config watcher. Pushes the new
-        thresholds into the running monitor without restarting."""
-        Config.load_toml()
-        if self._monitor is None:
-            # Config might have re-enabled us; spin up now.
-            if getattr(Config, "sun_avoidance_enabled", True):
-                self.start()
-            return
-        self._monitor.reload(
-            min_separation_deg=Config.sun_avoidance_min_sep_deg,
-            alt_threshold_deg=Config.sun_avoidance_alt_threshold_deg,
-            jog_speed=Config.sun_avoidance_jog_speed,
-            jog_duration_s=Config.sun_avoidance_jog_duration_s,
-            enabled=Config.sun_avoidance_enabled,
+        ids = (
+            {int(dev["device_num"]) for dev in Config.seestars}
+            if options["enabled"]
+            else set()
         )
+        for tid in self._monitors.keys() - ids:
+            self._monitors.pop(tid).stop()
+            _ss.set_sun_monitor(None, tid)
+        for tid in sorted(ids):
+            if tid in self._monitors:
+                self._monitors[tid].reload(**options)
+                continue
+            monitor = _ss.SunSafetyMonitor(
+                altaz_reader=_make_altaz_reader(tid),
+                jog_command=_make_jog_command(tid),
+                abort_active=partial(_abort_active_sessions, tid),
+                preempt=partial(_preempt, tid),
+                jog_telescope_id=tid,
+                frame_reader=partial(_lt.load_session_mount_frame, tid, required=True),
+                site_reader=partial(_site, tid),
+                travel_reader=partial(_travel, tid),
+                **options,
+            )
+            self._monitors[tid] = monitor
+            _ss.set_sun_monitor(monitor, tid)
+            monitor.start()
 
-    def stop(self) -> None:
-        if self._monitor is not None:
-            self._monitor.stop()
-        _ss.set_sun_monitor(None)
+    def stop(self):
+        for tid, monitor in self._monitors.items():
+            monitor.stop()
+            _ss.set_sun_monitor(None, tid)
+        self._monitors.clear()
 
 
-# ---------- callbacks / adapters ----------
+def _device(tid):
+    from device.telescope import get_seestar_device
+
+    return get_seestar_device(tid)
 
 
-def _make_altaz_reader() -> _ss.AltazReader:
-    """Build a callable that reads the first configured scope's sky
-    (az, alt). Returns None on any failure so the monitor skips a
-    tick rather than crashing.
+def _site(tid):
+    try:
+        frame = _device(tid).site_altaz_frame
+    except (KeyError, AttributeError):
+        frame = None
+    return _ss.scope_site(tid, frame)
 
-    Senses from the raw motor encoder (``scope_get_horiz_coord``) via
-    :func:`device.sun_safety.make_scope_altaz_reader` — NOT from firmware
-    RA/Dec, which reads (0, 0) until the first plate-solve alignment and
-    left the monitor blind during exactly the daytime, pre-alignment
-    window where sun protection matters most."""
 
-    def _method_sync(method: str, params: Optional[dict] = None) -> object:
-        from device.alpaca_client import AlpacaClient
+def _travel(tid, wrapped):
+    from device.plant_limits import AzimuthLimits, CumulativeAzTracker
 
-        tid = _primary_telescope_id()
-        cli = AlpacaClient("127.0.0.1", int(Config.port), tid)
-        return cli.method_sync(method, params)
+    limits = AzimuthLimits.for_telescope(tid)
+    if limits is None:
+        raise ValueError("mount limits unavailable")
+    tracker = CumulativeAzTracker.for_telescope(tid, wrapped)
+    return dict(
+        cumulative_az_deg=tracker.cum_az_deg if tracker.initialized else None,
+        az_bounds=(limits.usable_ccw_cum_deg, limits.usable_cw_cum_deg),
+        el_bounds=(limits.el_usable_down_deg, limits.el_usable_up_deg),
+    )
+
+
+def _make_altaz_reader(tid):
+    def _method_sync(method):
+        dev = _device(tid)
+        if not dev.is_connected:
+            return None
+        return dev.send_message_param_sync({"method": method})
 
     return _ss.make_scope_altaz_reader(_method_sync)
 
 
-def _make_jog_command() -> _ss.RawJogCommand:
-    """Build the privileged jog callable. Uses the raw AlpacaClient
-    directly (bypasses device.velocity_controller.speed_move, which
-    would short-circuit on the lockout event the monitor just set)."""
-
-    def _jog(speed: int, angle: int, dur_sec: int) -> None:
-        from device.alpaca_client import AlpacaClient
-
-        tid = _primary_telescope_id()
-        cli = AlpacaClient("127.0.0.1", int(Config.port), tid)
-        cli.method_sync(
-            "scope_speed_move",
-            {"speed": int(speed), "angle": int(angle), "dur_sec": int(dur_sec)},
+def _preempt(tid):
+    dev = _device(tid)
+    dev._motion.preempt()
+    goto = dev.is_goto()
+    dev.cancel_scheduler()
+    if goto:
+        # Stop the firmware operation before the escape. Do not wait for
+        # its terminal event or let a stale reply restart the scheduler.
+        dev.send_message_param(
+            {"method": "iscope_stop_view", "params": {"stage": "AutoGoto"}}
         )
+
+
+def _make_jog_command(tid):
+    """Privilege is scoped to the local watchdog call on the target device."""
+    from device.motor_reply import motion_reply_ok
+
+    def _jog(speed, angle, dur_sec):
+        dev = _device(tid)
+        with dev._motion.emergency():
+            reply = dev.send_message_param_sync(
+                {
+                    "method": "scope_speed_move",
+                    "params": {
+                        "speed": int(speed),
+                        "angle": int(angle),
+                        "dur_sec": int(dur_sec),
+                    },
+                }
+            )
+        if not motion_reply_ok(reply):
+            raise RuntimeError("emergency motor command unconfirmed")
 
     return _jog
 
 
-def _abort_active_sessions() -> None:
-    """Stop every mount-driving session on every configured scope: live
+def _abort_active_sessions(telescope_id: Optional[int] = None) -> None:
+    """Stop every mount-driving session on the affected scope: live
     tracker, rotation calibration, calibrate-motion, nighttime calibration
     (session + hands-free auto-runner), and the sky-visibility mapper.
     Covering all of them matters — any survivor re-slews right after the
@@ -163,22 +191,13 @@ def _abort_active_sessions() -> None:
     )
     for dev in getattr(Config, "seestars", []) or []:
         tid = int(dev["device_num"])
+        if telescope_id is not None and telescope_id != tid:
+            continue
         for name, stop in stops:
             try:
                 stop(tid)
             except Exception:
                 logger.debug("%s stop raised for %s", name, dev, exc_info=True)
-
-
-def _primary_telescope_id() -> int:
-    """Return the first configured seestar's device_num, defaulting to 1."""
-    seestars = getattr(Config, "seestars", None) or []
-    if seestars:
-        try:
-            return int(seestars[0]["device_num"])
-        except (KeyError, TypeError, ValueError):
-            pass
-    return 1
 
 
 __all__ = ["LiveTrackerMain"]

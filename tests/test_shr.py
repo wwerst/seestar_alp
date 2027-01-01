@@ -121,3 +121,58 @@ def test_transaction_id_monotonic():
     first = shr.getNextTransId()
     second = shr.getNextTransId()
     assert second > first
+
+
+def test_property_response_error_message_from_args_when_no_message_attr():
+    req = DummyReq(method="GET", params={"ClientTransactionID": "4"})
+    err = type("Err", (), {})()
+    err.number = 2
+    err.args = ("error from args",)
+    rsp = shr.PropertyResponse("ignored", req, err)
+    payload = json.loads(rsp.json)
+    assert payload["ErrorMessage"] == "error from args"
+
+
+def test_property_response_error_message_empty_when_no_message_and_no_args():
+    req = DummyReq(method="GET", params={"ClientTransactionID": "5"})
+    err = type("Err", (), {})()
+    err.number = 3
+    err.args = ()
+    rsp = shr.PropertyResponse("ignored", req, err)
+    payload = json.loads(rsp.json)
+    assert payload["ErrorMessage"] == ""
+
+
+def test_property_response_error_message_prefers_message_attr_over_args():
+    req = DummyReq(method="GET", params={"ClientTransactionID": "6"})
+    err = type("Err", (), {})()
+    err.number = 4
+    err.message = "from message attr"
+    err.args = ("from args",)
+    rsp = shr.PropertyResponse("ignored", req, err)
+    payload = json.loads(rsp.json)
+    assert payload["ErrorMessage"] == "from message attr"
+
+
+def test_transaction_id_unique_under_concurrency():
+    # Regression: getNextTransId read _stid after releasing the lock, so
+    # concurrent requests could observe duplicate/non-monotonic ids.
+    import threading
+
+    shr._stid = 0
+    results = []
+    append_lock = threading.Lock()
+
+    def worker():
+        for _ in range(50):
+            tid = shr.getNextTransId()
+            with append_lock:
+                results.append(tid)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(results) == len(set(results))  # every id unique

@@ -140,11 +140,15 @@ def test_static_provider_valid_range_wide():
 
 
 def _install_fake_cli(monkeypatch, cli):
-    """Patch device.calibrate_motion.AlpacaClient so the session thread
-    uses our in-process fake instead of hitting a real Alpaca endpoint."""
-    import device.alpaca_client as ac
+    """Patch device.calibrate_motion.get_mount_client so the session thread
+    uses our in-process fake instead of acquiring a real transport.
 
-    monkeypatch.setattr(ac, "AlpacaClient", lambda *a, **kw: cli)
+    Patching the factory (rather than the AlpacaClient fallback) keeps the
+    stub independent of whether a live Seestar object happens to be
+    registered in device.telescope.seestar_dev by another test."""
+    import device.calibrate_motion as cm
+
+    monkeypatch.setattr(cm, "get_mount_client", lambda *a, **kw: cli)
 
 
 def test_session_start_then_stop_clean(monkeypatch, tmp_path):
@@ -224,7 +228,9 @@ def test_session_jog_moves_target(monkeypatch, tmp_path):
     try:
         time.sleep(0.6)
         session.set_jog(1.0, 0.0)
-        time.sleep(1.0)
+        time.sleep(0.5)
+        session.set_jog(1.0, 0.0)
+        time.sleep(0.5)
         # The provider's get_target should reflect ~+1° on az from where
         # it started after 1 s at 1 °/s.
         az, _el = session.provider.get_target()
@@ -257,13 +263,8 @@ def test_session_double_start_raises(monkeypatch, tmp_path):
         session.stop(timeout=3.0)
 
 
-def test_session_outer_motor_stop_bypasses_sun_safety_lockout(monkeypatch, tmp_path):
-    """If the streaming controller's inner ``speed_move(0, 0, ...)`` cleanup
-    is refused mid-lockout (``SunSafetyLocked``), the session's outer
-    finally must still issue a direct ``method_sync('scope_speed_move',
-    {0,0,1})`` so the motor halts. Without the outer guard the previous
-    tick's command keeps running until its firmware ``dur_sec`` TTL.
-    """
+def test_session_motor_stop_bypasses_sun_safety_lockout(monkeypatch, tmp_path):
+    """The streaming exit stop bypasses the nonzero-command lockout."""
     import device.streaming_controller as sc
     from device.sun_safety import SunSafetyLocked
 
@@ -279,11 +280,6 @@ def test_session_outer_motor_stop_bypasses_sun_safety_lockout(monkeypatch, tmp_p
     )
     assert cli.state.last_cmd == (100, 0, 5)
 
-    # Refuse all subsequent ``speed_move`` calls to simulate sun-safety
-    # lockout. ``streaming_controller.track``'s tick loop and inner
-    # ``finally`` both go through this wrapper, so neither will issue a
-    # zero command. Only the outer ``method_sync`` we added to
-    # ``CalibrateMotionSession._run`` can clear the motor.
     def _refused(*_a, **_kw):
         raise SunSafetyLocked("test: lockout active")
 
@@ -301,22 +297,12 @@ def test_session_outer_motor_stop_bypasses_sun_safety_lockout(monkeypatch, tmp_p
         session.stop(timeout=3.0)
     assert not session.is_alive()
     assert cli.state.last_cmd == (0, 0, 1), (
-        "outer motor-stop did not bypass speed_move lockout; "
-        f"last_cmd={cli.state.last_cmd}"
+        f"motor-stop did not bypass speed_move lockout; last_cmd={cli.state.last_cmd}"
     )
 
 
-def test_session_outer_motor_stop_skipped_during_sun_safety_jog(monkeypatch, tmp_path):
-    """H1: companion to the lockout-bypass test above. While the sun-safety
-    monitor's emergency jog-away is in flight, the session's outer ``finally``
-    must SKIP the raw ``scope_speed_move(0, 0, 1)`` — issuing it would cancel
-    the jog-away and strand the mount inside the sun cone. The jog's firmware
-    ``dur_sec`` bounds the motion, so skipping cannot leave the motor running.
-
-    This mirrors the identical guard in ``CalibrationSession._run``,
-    ``LiveTrackSession`` and ``velocity_controller._motor_stop_on_exit`` — all
-    four raw-stop sites must skip under an active jog window.
-    """
+def test_session_motor_stop_skipped_during_sun_safety_jog(monkeypatch, tmp_path):
+    """Never truncate the sun monitor's emergency jog on session exit."""
     import device.streaming_controller as sc
     from device.sun_safety import SunSafetyLocked
 
@@ -332,14 +318,11 @@ def test_session_outer_motor_stop_skipped_during_sun_safety_jog(monkeypatch, tmp
     )
     assert cli.state.last_cmd == (100, 0, 5)
 
-    # Refuse every ``speed_move`` so the inner (streaming-controller) cleanup
-    # cannot zero the motor — the outer raw ``method_sync`` stop is then the
-    # only remaining path to a zero command, and the jog guard must skip it.
     def _refused(*_a, **_kw):
         raise SunSafetyLocked("test: lockout active")
 
     monkeypatch.setattr(sc, "speed_move", _refused)
-    # Emergency jog-away in flight → outer raw stop must be skipped.
+    # Emergency jog-away in flight → exit stop must be skipped.
     monkeypatch.setattr(
         "device.sun_safety.sun_safety_jog_in_progress", lambda tid=None: True
     )
@@ -355,10 +338,10 @@ def test_session_outer_motor_stop_skipped_during_sun_safety_jog(monkeypatch, tmp
     finally:
         session.stop(timeout=3.0)
     assert not session.is_alive()
-    # Outer raw stop skipped → the primed command is untouched; in particular
+    # Exit stop skipped → the primed command is untouched; in particular
     # ``last_cmd`` is NOT the (0, 0, 1) session-exit stop.
     assert cli.state.last_cmd == (100, 0, 5), (
-        "outer motor-stop fired during the sun-safety jog window; "
+        "motor-stop fired during the sun-safety jog window; "
         f"last_cmd={cli.state.last_cmd}"
     )
 
@@ -525,7 +508,7 @@ def test_live_tracker_refuses_when_motion_running(monkeypatch, tmp_path):
         def valid_range(self):
             return (self._t0, self._t1)
 
-    monkeypatch.setattr(lt, "AlpacaClient", lambda *a, **kw: object())
+    monkeypatch.setattr(lt, "get_mount_client", lambda *a, **kw: object())
     session = LiveTrackSession(
         telescope_id=66,
         target_kind="file",
@@ -646,3 +629,57 @@ def test_motion_session_threshold_default_below_smallest_increment():
     nudge so a single 0.005° nudge actually shows ``settled=False`` until
     the mount has moved through it."""
     assert DEFAULT_SETTLED_THRESHOLD_DEG <= 0.0025 + 1e-9
+
+
+# ---------- persisted cable-wrap state is loaded, not discarded ------
+
+
+def test_session_run_loads_persisted_cable_wrap_state(monkeypatch, tmp_path):
+    """_run must read the encoder az and pass it to
+    CumulativeAzTracker.load_or_fresh (whose current_wrapped_az_deg argument
+    is required). Before the fix the no-argument call always raised
+    TypeError and a fresh tracker silently replaced the persisted state."""
+    import json
+    import types
+
+    import device.calibrate_motion as cm
+    from device.plant_limits import CumulativeAzTracker
+
+    state = tmp_path / "plant_limits_state.json"
+    state.write_text(
+        json.dumps({"cum_az_deg": 300.0, "wrapped_az_deg": -60.0}),
+        encoding="utf-8",
+    )
+    real_load = CumulativeAzTracker.load_or_fresh.__func__
+    seen: dict = {}
+
+    def _load(cls, current_wrapped_az_deg, path=None, tol_deg=2.0):
+        seen["current_wrapped_az_deg"] = current_wrapped_az_deg
+        return real_load(cls, current_wrapped_az_deg, path=str(state), tol_deg=tol_deg)
+
+    monkeypatch.setattr(CumulativeAzTracker, "load_or_fresh", classmethod(_load))
+
+    captured: dict = {}
+
+    def _fake_track(cli, provider, **kwargs):
+        captured["az_tracker"] = kwargs.get("az_tracker")
+        return types.SimpleNamespace(ok=True, exit_reason="stop_signal", errors=[])
+
+    monkeypatch.setattr(cm, "track", _fake_track)
+
+    cli = FakeMountClient()
+    cli.set_position(az_deg=-60.0, el_deg=30.0)
+    _install_fake_cli(monkeypatch, cli)
+
+    session = CalibrateMotionSession(
+        telescope_id=99,
+        log_dir=tmp_path,
+        max_duration_s=5.0,
+        dry_run=True,
+    )
+    session._run()
+
+    assert seen["current_wrapped_az_deg"] == pytest.approx(-60.0)
+    tracker = captured["az_tracker"]
+    assert tracker is not None
+    assert tracker.cum_az_deg == pytest.approx(300.0)

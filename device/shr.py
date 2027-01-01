@@ -244,8 +244,12 @@ class PropertyResponse:
             self.Value = value
             logger.debug(f"{req.remote_addr} <- {str(value)}")
         self.ErrorNumber = err.number
-        if "message" in err.__dict__:
+        if hasattr(err, "message"):
             self.ErrorMessage = err.message
+        elif err.args:
+            self.ErrorMessage = str(err.args[0])
+        else:
+            self.ErrorMessage = ""
 
     @property
     def json(self) -> str:
@@ -290,7 +294,12 @@ class MethodResponse:
             self.Value = value
             logger.debug(f"{req.remote_addr} <- {str(value)}")
         self.ErrorNumber = err.number
-        self.ErrorMessage = err.message
+        if hasattr(err, "message"):
+            self.ErrorMessage = err.message
+        elif err.args:
+            self.ErrorMessage = str(err.args[0])
+        else:
+            self.ErrorMessage = ""
 
     @property
     def json(self) -> str:
@@ -309,4 +318,6 @@ def getNextTransId() -> int:
     with _lock:
         global _stid
         _stid += 1
-    return _stid
+        # Read inside the lock: returning after release let concurrent requests
+        # (ThreadingWSGIServer) observe duplicate/non-monotonic ids.
+        return _stid

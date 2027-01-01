@@ -23,6 +23,7 @@ from device.shr import (
     to_bool,
 )
 from device.exceptions import *  # Nothing but exception classes
+from device import horizon
 from device.seestar_device import Seestar
 from device.seestar_federation import Seestar_Federation
 from alpaca.telescope import *
@@ -45,6 +46,25 @@ seestar_logcollector: dict[int, SeestarLogging] = {}
 # set to 0 for the simple case of controlling only one instance of this device type.
 #
 maxdev = 10  # Single instance
+
+# Alpaca MoveAxis maps onto the firmware's scope_speed_move, which takes a
+# direction in degrees and a speed in the mount's native units, clamped at
+# 1440 (seestar-spec, READ). The physical unit of that speed is not
+# established, so Rate is passed through as the native speed and AxisRates
+# advertises the native range. Axis 0 (RA/azimuth) moves along 0/180 degrees
+# and axis 1 (Dec/altitude) along 90/270, the same convention the web
+# joystick uses; the tertiary axis is not supported.
+MOVE_AXIS_ANGLE = {0: 0, 1: 90}
+MOVE_AXIS_MAX_SPEED = 1440.0
+
+
+def _parse_axis(axisstr):
+    """Return the axis as an int 0..2, or None when it is not one."""
+    try:
+        axis = int(axisstr)
+    except (TypeError, ValueError):
+        return None
+    return axis if axis in (0, 1, 2) else None
 
 
 # -----------
@@ -224,11 +244,17 @@ class action:
             elif action_name == "start_mosaic":
                 result = cur_dev.start_mosaic(params)
                 resp.text = MethodResponse(req, value=result).json
+            elif action_name == "start_framed_mosaic":
+                result = cur_dev.start_framed_mosaic(params)
+                resp.text = MethodResponse(req, value=result).json
             elif action_name == "goto_target":
                 result = cur_dev.goto_target(params)
                 resp.text = MethodResponse(req, value=result).json
             elif action_name == "stop_goto_target":
                 result = cur_dev.stop_goto_target()
+                resp.text = MethodResponse(req, value=result).json
+            elif action_name == "force_stop_goto":
+                result = cur_dev.force_stop_goto()
                 resp.text = MethodResponse(req, value=result).json
             elif action_name == "is_goto":
                 result = cur_dev.is_goto()
@@ -306,22 +332,71 @@ class action:
             elif action_name == "skip_scheduler_cur_item":
                 result = cur_dev.skip_scheduler_cur_item(params)
                 resp.text = MethodResponse(req, value=result).json
+            # The horizon belongs to the site, not to one scope.
+            elif action_name == "get_horizon":
+                result = horizon.describe()
+                resp.text = MethodResponse(req, value=result).json
+            elif action_name == "check_target_visibility":
+                try:
+                    result = horizon.check_target(params)
+                    resp.text = MethodResponse(req, value=result).json
+                except horizon.InvalidTarget as e:
+                    result = f"check_target_visibility: {e}"
+                    resp.text = MethodResponse(req, InvalidValueException(result)).json
+                except horizon.SiteLocationUnknown as e:
+                    result = f"check_target_visibility: {e}"
+                    resp.text = MethodResponse(req, ValueNotSetException(result)).json
+            elif action_name == "target_visibility_window":
+                try:
+                    result = horizon.target_window(params)
+                    resp.text = MethodResponse(req, value=result).json
+                except horizon.InvalidTarget as e:
+                    result = f"target_visibility_window: {e}"
+                    resp.text = MethodResponse(req, InvalidValueException(result)).json
+                except horizon.SiteLocationUnknown as e:
+                    result = f"target_visibility_window: {e}"
+                    resp.text = MethodResponse(req, ValueNotSetException(result)).json
+            elif action_name == "get_night_events":
+                try:
+                    result = horizon.night_events()
+                    resp.text = MethodResponse(req, value=result).json
+                except horizon.SiteLocationUnknown as e:
+                    result = f"get_night_events: {e}"
+                    resp.text = MethodResponse(req, ValueNotSetException(result)).json
+            else:
+                # Unknown/misspelled action: ASCOM expects ActionNotImplemented,
+                # not an empty 200 body with no Alpaca JSON for the client.
+                result = f"Action '{action_name}' is not implemented."
+                resp.text = MethodResponse(
+                    req, ActionNotImplementedException(result)
+                ).json
+
             if log_debug:
                 cur_dev.logger.debug(f"response: {result}")
             else:
                 cur_dev.logger.info(f"response: {result}")
 
-            if hasattr(cur_dev, "event_callbacks"):
+            # Post-success event-callback dispatch must NOT clobber the response
+            # already built above: a raising callback (or a non-dict `params`
+            # expanded via **params) previously turned a real success into a
+            # DriverException. Guard the payload type and isolate each callback.
+            if hasattr(cur_dev, "event_callbacks") and isinstance(params, dict):
                 event_name = f"action_{action_name}"
                 for cb in cur_dev.event_callbacks:
-                    if (
-                        event_name in cb.fireOnEvents()
-                        or "action_*" in cb.fireOnEvents()
-                    ):
-                        cb.eventFired(cur_dev, {"Event": event_name, **params})
+                    try:
+                        if (
+                            event_name in cb.fireOnEvents()
+                            or "action_*" in cb.fireOnEvents()
+                        ):
+                            cb.eventFired(cur_dev, {"Event": event_name, **params})
+                    except Exception as cb_ex:
+                        cur_dev.logger.warn(
+                            f"event callback {cb} failed for {event_name}: {cb_ex}"
+                        )
         except Exception as ex:
             resp.text = MethodResponse(
-                req, DevDriverException(0x500, "\n".join(ex.args), ex)
+                req,
+                DevDriverException(0x500, "\n".join(str(a) for a in ex.args), ex),
             ).json
             cur_dev.logger.warn(f"Error making request: {ex}")
 
@@ -357,7 +432,15 @@ class connected:
             if conn:
                 seestar_dev[devnum].start_watch_thread()
             else:
-                seestar_dev[devnum].end_watch_thread()
+                # The underlying Seestar connection is a single shared resource
+                # owned by the app lifecycle (started at app.py startup, torn
+                # down at app shutdown). It is used concurrently by the web UI,
+                # the scheduler, and every other ASCOM client. Honouring one
+                # client's Connected=false by calling end_watch_thread() would
+                # disconnect the device for *everyone* (ConformU/NINA routinely
+                # toggle Connected during a session). Treat a client disconnect
+                # as a logical no-op instead of a physical teardown.
+                pass
             resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
@@ -1278,9 +1361,15 @@ class siderealtime:
             ).json
             return
         try:
-            # ----------------------
-            val = DriveRates.driveSidereal
-            # ----------------------
+            # Local Apparent Sidereal Time in hours at the site longitude.
+            # Previously returned DriveRates.driveSidereal (enum == 0), so
+            # SiderealTime was always 0 and clients computing hour angle broke.
+            from astropy.time import Time
+            import astropy.units as u
+
+            lon = seestar_dev[devnum].site_longitude or 0.0
+            lst = Time.now().sidereal_time("apparent", longitude=lon * u.deg)
+            val = float(lst.hour)
             resp.text = PropertyResponse(val, req).json
         except Exception as ex:
             resp.text = PropertyResponse(
@@ -1732,10 +1821,9 @@ class trackingrates:
             ).json
             return
         try:
-            # ----------------------
-            # val = {0}
-            val = 0  # above caused error, this works
-            # ----------------------
+            # ASCOM TrackingRates must be an ARRAY of supported DriveRates, not
+            # a bare int. The Seestar tracks at the sidereal rate only.
+            val = [DriveRates.driveSidereal]
             resp.text = PropertyResponse(val, req).json
         except Exception as ex:
             resp.text = PropertyResponse(
@@ -1819,9 +1907,19 @@ class axisrates:
                 None, req, NotConnectedException("Not Connected.")
             ).json
             return
+        axis = _parse_axis(get_request_field("Axis", req))
+        if axis is None:
+            resp.text = PropertyResponse(
+                None, req, InvalidValueException("Axis must be 0, 1 or 2.")
+            ).json
+            return
         try:
             # ----------------------
-            val = {0}
+            val = (
+                [{"Minimum": 0.0, "Maximum": MOVE_AXIS_MAX_SPEED}]
+                if axis in MOVE_AXIS_ANGLE
+                else []
+            )
             # ----------------------
             resp.text = PropertyResponse(val, req).json
         except Exception as ex:
@@ -1838,9 +1936,15 @@ class canmoveaxis:
                 None, req, NotConnectedException("Not Connected.")
             ).json
             return
+        axis = _parse_axis(get_request_field("Axis", req))
+        if axis is None:
+            resp.text = PropertyResponse(
+                None, req, InvalidValueException("Axis must be 0, 1 or 2.")
+            ).json
+            return
         try:
             # ----------------------
-            val = True
+            val = axis in MOVE_AXIS_ANGLE
             # ----------------------
             resp.text = PropertyResponse(val, req).json
         except Exception as ex:
@@ -1914,23 +2018,27 @@ class moveaxis:
                 req, InvalidValueException('Rate " + ratestr + " not a valid number.')
             ).json
             return
-        ### RANGE CHECK AS NEEDED ###         # Raise Alpaca InvalidValueException with details!
+        if axis not in MOVE_AXIS_ANGLE or abs(rate) > MOVE_AXIS_MAX_SPEED:
+            resp.text = MethodResponse(
+                req,
+                InvalidValueException(
+                    f"Axis must be 0 or 1 and |Rate| at most {MOVE_AXIS_MAX_SPEED:g}."
+                ),
+            ).json
+            return
+        angle = MOVE_AXIS_ANGLE[axis] + (180 if rate < 0 else 0)
         try:
             # -----------------------------
-            # move_scope enforces the sun-avoidance pre-flight + emergency
-            # lockout and returns False when it refuses the jog. Surface that
-            # as an ASCOM InvalidOperationException instead of a silent no-op.
-            if seestar_dev[devnum].move_scope(axis, rate) is False:
+            if seestar_dev[devnum].move_scope(angle, abs(rate)):
+                resp.text = MethodResponse(req).json
+            else:
                 resp.text = MethodResponse(
                     req,
                     InvalidOperationException(
-                        "MoveAxis refused: sun-avoidance pre-flight or "
-                        "emergency lockout active (or the mount is slewing)."
+                        "MoveAxis refused: sun-avoidance pre-flight, emergency lockout or mount busy."
                     ),
                 ).json
-                return
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req, DevDriverException(0x500, "Telescope.Moveaxis failed", ex)
@@ -2150,16 +2258,23 @@ class slewtocoordinates:
         ### RANGE CHECK AS NEEDED ###       # Raise Alpaca InvalidValueException with details!
         try:
             # -----------------------------
-            seestar_dev[devnum].goto_target(
+            if seestar_dev[devnum].goto_target(
                 {
                     "ra": rightascension,
                     "dec": declination,
                     "is_j2000": False,
                     "target_name": "unknown",
                 }
-            )
+            ):
+                resp.text = MethodResponse(req).json
+            else:
+                resp.text = MethodResponse(
+                    req,
+                    InvalidOperationException(
+                        "SlewToCoordinates refused: sun-avoidance pre-flight, mount busy or device rejection."
+                    ),
+                ).json
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req, DevDriverException(0x500, "Telescope.Slewtocoordinates failed", ex)
@@ -2204,16 +2319,23 @@ class slewtocoordinatesasync:
         ### RANGE CHECK AS NEEDED ###       # Raise Alpaca InvalidValueException with details!
         try:
             # -----------------------------
-            seestar_dev[devnum].goto_target(
+            if seestar_dev[devnum].goto_target(
                 {
                     "ra": rightascension,
                     "dec": declination,
                     "is_j2000": False,
                     "target_name": "unknown",
                 }
-            )
+            ):
+                resp.text = MethodResponse(req).json
+            else:
+                resp.text = MethodResponse(
+                    req,
+                    InvalidOperationException(
+                        "SlewToCoordinatesAsync refused: sun-avoidance pre-flight, mount busy or device rejection."
+                    ),
+                ).json
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req,
@@ -2233,16 +2355,23 @@ class slewtotarget:
             return
         try:
             # -----------------------------
-            seestar_dev[devnum].goto_target(
+            if seestar_dev[devnum].goto_target(
                 {
                     "ra": seestar_dev[devnum].target_ra,
                     "dec": seestar_dev[devnum].target_dec,
                     "is_j2000": False,
                     "target_name": "unknown",
                 }
-            )
+            ):
+                resp.text = MethodResponse(req).json
+            else:
+                resp.text = MethodResponse(
+                    req,
+                    InvalidOperationException(
+                        "SlewToTarget refused: sun-avoidance pre-flight, mount busy or device rejection."
+                    ),
+                ).json
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req, DevDriverException(0x500, "Telescope.Slewtotarget failed", ex)
@@ -2259,16 +2388,23 @@ class slewtotargetasync:
             return
         try:
             # -----------------------------
-            seestar_dev[devnum].goto_target(
+            if seestar_dev[devnum].goto_target(
                 {
                     "ra": seestar_dev[devnum].target_ra,
                     "dec": seestar_dev[devnum].target_dec,
                     "is_j2000": False,
                     "target_name": "unknown",
                 }
-            )
+            ):
+                resp.text = MethodResponse(req).json
+            else:
+                resp.text = MethodResponse(
+                    req,
+                    InvalidOperationException(
+                        "SlewToTargetAsync refused: sun-avoidance pre-flight, mount busy or device rejection."
+                    ),
+                ).json
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req, DevDriverException(0x500, "Telescope.Slewtotargetasync failed", ex)
@@ -2358,9 +2494,21 @@ class synctocoordinates:
         ### RANGE CHECK AS NEEDED ###       # Raise Alpaca InvalidValueException with details!
         try:
             # -----------------------------
-            seestar_dev[devnum].sync_target([rightascension, declination])
+            sync_result = seestar_dev[devnum].sync_target([rightascension, declination])
+            # sync_target returns a plain message string when the scheduler is
+            # active, or a result dict that may carry an "error" key.
+            if isinstance(sync_result, str) or (
+                isinstance(sync_result, dict) and "error" in sync_result
+            ):
+                resp.text = MethodResponse(
+                    req,
+                    InvalidOperationException(
+                        f"SyncToCoordinates failed: {sync_result}"
+                    ),
+                ).json
+            else:
+                resp.text = MethodResponse(req).json
             # -----------------------------
-            resp.text = MethodResponse(req).json
         except Exception as ex:
             resp.text = MethodResponse(
                 req, DevDriverException(0x500, "Telescope.Synctocoordinates failed", ex)

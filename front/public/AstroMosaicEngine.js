@@ -67,12 +67,11 @@
  * 
  * Requirements:
  *
- *      Aladin Lite needs the following CSS to be loaded::
- *      <link rel="stylesheet" href="https://aladin.u-strasbg.fr/AladinLite/api/v2/latest/aladin.min.css" / >
- *
- *      Aladin Lite needs the following scripts to be loaded:
+ *      Aladin Lite v3 needs the following scripts to be loaded, in this order
+ *      (no separate CSS file is needed; aladin.js is the vendored copy):
  *      <script type="text/javascript" src="https://code.jquery.com/jquery-1.12.1.min.js" charset="utf-8">< /script>
- *      <script type="text/javascript" src="https://aladin.u-strasbg.fr/AladinLite/api/v2/latest/aladin.min.js" charset="utf-8">< /script>
+ *      <script type="text/javascript" src="public/vendor/aladin-lite/aladin.js" charset="utf-8">< /script>
+ *      <script type="text/javascript" src="public/dss_survey.js">< /script>
  *
  *      Google Charts needs the following script to be loaded:
  *      <script type="text/javascript" src="https://www.gstatic.com/charts/loader.js">< /script>
@@ -126,16 +125,7 @@ function AstroMosaicEngine(target, params, target_div, day_div, year_div, radec_
         panel_view_text : null
     };
 
-    if (engine_params.horizonSoft != null && engine_params.horizonHard == null) {
-        // we have only soft horizon, use it as hard horizon
-        console.log('AstroMosaicEngine, use soft horizon as hard horizon');
-        engine_params.horizonHard = engine_params.horizonSoft;
-        engine_params.horizonSoft = null;
-    }
-    if (engine_params.horizonSoft != null) {
-        engine_params.horizonSoft = fillHorizonLimits(engine_params.horizonSoft);
-    }
-    engine_params.horizonHard = fillHorizonLimits(engine_params.horizonHard);
+    normalizeHorizonLimits(engine_params);
 
     if (engine_params.UTCdate_ms == null) {
         // Use current date
@@ -166,23 +156,56 @@ function getAstroMosaicFov(fov)
     return (fov*60.0)/3600.0;
 }
 
-/* 
- * Ensure that we have horizon limits fov every 5 arcminutes.
+/*
+ * Ensure that we have horizon limits for every 5 degrees, 0 to 355.
  */
 function fillHorizonLimits(horizon_limits)
 {
     if (horizon_limits == null || horizon_limits.length == 0) {
         horizon_limits = [0];
+    } else {
+        // A copy: the caller's array is left as it was.
+        horizon_limits = horizon_limits.slice();
     }
     var len = horizon_limits.length;
-    if (len < 71) {
-        // we need limit for every 5 arcminutes
+    if (len < 72) {
+        // we need limit for every 5 degrees
         var last = horizon_limits[len-1];
-        for (var k = len; k < 71; k++) {
+        for (var k = len; k < 72; k++) {
             horizon_limits[k] = last;
         }
     }
     return horizon_limits;
+}
+
+/*
+ * Soft and hard horizon limits of engine_params, padded to one value every
+ * 5 degrees. With only a soft horizon, it is used as the hard one; with
+ * neither, the hard horizon is flat at 0 degrees. Padding is idempotent, so
+ * the AstroMosaicEngine() wrapper and direct callers of
+ * StartAstroMosaicViewerEngine() get the same horizon.
+ */
+function normalizeHorizonLimits(engine_params)
+{
+    if (engine_params.horizonSoft != null && engine_params.horizonHard == null) {
+        // we have only soft horizon, use it as hard horizon
+        console.log('AstroMosaicEngine, use soft horizon as hard horizon');
+        engine_params.horizonHard = engine_params.horizonSoft;
+        engine_params.horizonSoft = null;
+    }
+    if (engine_params.horizonSoft != null) {
+        engine_params.horizonSoft = fillHorizonLimits(engine_params.horizonSoft);
+    }
+    engine_params.horizonHard = fillHorizonLimits(engine_params.horizonHard);
+}
+
+/*
+ * Index in the horizon limits of azimuth az, in degrees. Azimuths of
+ * 357.5 degrees and more round to 360, which is limit 0.
+ */
+function horizonLimitIndex(az)
+{
+    return Math.round(az / 5) % 72;
 }
 
 function filterImageTargetList(image_target_list)
@@ -201,6 +224,13 @@ function filterImageTargetList(image_target_list)
         }
     }
     return { image_target_list: new_image_target_list, marker_list: marker_list };
+}
+
+// Sky background for the Aladin views. dss_survey.js (loaded before this file
+// by the planner page) picks CDS or its ESA mirror; without it use the CDS id.
+function dssSurvey()
+{
+    return window.SSCDssSurvey ? window.SSCDssSurvey.current() : "P/DSS2/color";
 }
 
 // orbital elements of planets
@@ -327,6 +357,22 @@ function StartAstroMosaicViewerEngine(
     var catalogSimbad = null;
     var catalogNED = null;
 
+    // If the survey source changes after the views exist (CDS unreachable at
+    // page load, ESA mirror chosen), switch the live views over to it.
+    if (window.SSCDssSurvey) {
+        window.SSCDssSurvey.onChange(function(survey) {
+            [engine_data.aladin].concat(engine_data.aladinarr).forEach(function(view) {
+                try {
+                    if (view && view.setBaseImageLayer) {
+                        view.setBaseImageLayer(survey);
+                    }
+                } catch (e) {
+                    console.warn("Unable to switch sky survey", e);
+                }
+            });
+        });
+    }
+
     console.log('StartAstroMosaicViewerEngine', engine_view_type, target);
 
     if (engine_view_type == 'get_engine_native_resources') {
@@ -340,6 +386,10 @@ function StartAstroMosaicViewerEngine(
         engine_native_resources.getTargetAboveRightNow = getTargetAboveRightNow;
         return;
     }
+
+    // Callers that bypass the AstroMosaicEngine() wrapper, like the planner
+    // card, may pass a partial horizon: normalize it as the wrapper does.
+    normalizeHorizonLimits(engine_params);
 
     if (!engine_params.timezoneOffset) {
         engine_params.timezoneOffset = 0;
@@ -1037,7 +1087,7 @@ function StartAstroMosaicViewerEngine(
             var softalt = null;        // target below soft horizon
             var hardalt = null;        // target below hard horizon or meridian transit
 
-            var horizon_index = Math.round(altaz.az / 5);
+            var horizon_index = horizonLimitIndex(altaz.az);
 
             if (prevaz != null) {
                 if ((prevaz > 180 && altaz.az < 180) || // from 360 to 0
@@ -1535,25 +1585,33 @@ function StartAstroMosaicViewerEngine(
     {
         console.log("resolveNameFromCatalogs " + name);
 
+        if (!engine_catalogs || engine_catalogs.length == 0) {
+            // the planner page passes no catalogs; findCatalogName() would
+            // also pop an alert for names it does not recognise
+            console.log("resolveNameFromCatalogs no catalogs loaded");
+            return false;
+        }
+
         var catinfo = findCatalogName(name);
         var target_info = null;
 
-        for (var i = 0; i < engine_catalogs.length; i++) {
+        var catalogs = engine_catalogs;
+        for (var i = 0; i < catalogs.length; i++) {
             if (catinfo.catalog_name != null) {
                 // we check specific catalog
-                if (catinfo.catalog_name != engine_catalogs[i].name) {
+                if (catinfo.catalog_name != catalogs[i].name) {
                     // not the catalog we want to check
-                    console.log("resolveNameFromCatalogs skip catalog " + engine_catalogs[i].name);
+                    console.log("resolveNameFromCatalogs skip catalog " + catalogs[i].name);
                     continue;
                 }
             }
-            console.log("resolveNameFromCatalogs check catalog " + engine_catalogs[i].name + " for name " + catinfo.name);
+            console.log("resolveNameFromCatalogs check catalog " + catalogs[i].name + " for name " + catinfo.name);
             if (catinfo.target_is_catalog_name) {
-                target_info = findTargetFromCatalog(engine_catalogs[i].targets, catinfo.name);
+                target_info = findTargetFromCatalog(catalogs[i].targets, catinfo.name);
             } else if (catinfo.is_exact_match) {
-                target_info = findExactMatch(engine_catalogs[i].targets, catinfo.name);
+                target_info = findExactMatch(catalogs[i].targets, catinfo.name);
             } else {
-                target_info = findFromCatalog(engine_catalogs[i].targets, catinfo.name);
+                target_info = findFromCatalog(catalogs[i].targets, catinfo.name);
             }
             if (target_info != null) {
                 // found
@@ -1570,6 +1628,90 @@ function StartAstroMosaicViewerEngine(
             console.log("resolveNameFromCatalogs not found");
             return false;
         }
+    }
+
+    // "01h33m50.89s" -> "01:33:50.89", "+30d39m36.8s" -> "+30:39:36.8"
+    function localSearchCoordinate(v)
+    {
+        return String(v).trim().replace(/[hd]/i, ":").replace(/m/i, ":").replace(/s$/i, "");
+    }
+
+    // Pick the entry of an /localsearch answer that is the named object.
+    // The server matches substrings (M3 also finds M30..M39), so prefer an
+    // exact catalogue id and only then fall back to the first hit.
+    function pickLocalSearchHit(hits, name)
+    {
+        var want = name.replace(/\s+/g, "").toUpperCase();
+        function tokens(h) {
+            var list = (h.identifiers || "").toUpperCase().split(/[\s,]+/).filter(Boolean);
+            (h.objectName || "").split(",").forEach(function(n) {
+                n = n.replace(/\s+/g, "").toUpperCase();
+                if (n) {
+                    list.push(n);
+                }
+            });
+            return list;
+        }
+        for (var i = 0; i < hits.length; i++) {
+            if (tokens(hits[i]).indexOf(want) != -1) {
+                return hits[i];
+            }
+        }
+        return hits.length == 1 ? hits[0] : null;
+    }
+
+    // Last resort when neither Sesame (CDS) nor the loaded catalogs know the
+    // name: ask this server's own object database (alp.dat), which needs no
+    // internet. Calls done(true) after setting the target, else done(false).
+    function resolveNameFromLocalSearch(name, done)
+    {
+        var root = (document.documentElement.dataset && document.documentElement.dataset.rootPath) || "";
+        var url = root + "/localsearch?target=" + encodeURIComponent(name);
+        console.log("resolveNameFromLocalSearch " + url);
+        fetch(url)
+            .then(function(response) {
+                if (!response.ok) {
+                    return null;
+                }
+                return response.text().then(function(text) { return text ? JSON.parse(text) : null; });
+            })
+            .then(function(hits) {
+                var hit = hits && hits.length ? pickLocalSearchHit(hits, name) : null;
+                if (hit == null) {
+                    console.log("resolveNameFromLocalSearch not found");
+                    done(false);
+                    return;
+                }
+                image_target = localSearchCoordinate(hit.ra) + " " + localSearchCoordinate(hit.dec);
+                console.log("resolveNameFromLocalSearch found " + hit.objectName + " at " + image_target);
+                target_name_found();
+                done(true);
+            })
+            .catch(function(err) {
+                console.log("resolveNameFromLocalSearch failed: " + err);
+                done(false);
+            });
+    }
+
+    // Sesame did not answer (or did not know the name): try the loaded catalogs,
+    // then this server's local database, then show the error.
+    function resolveNameFallback(name)
+    {
+        if (resolveNameFromCatalogs(name)) {
+            EngineViewImageByType();
+            return;
+        }
+        resolveNameFromLocalSearch(name, function(found) {
+            if (found) {
+                EngineViewImageByType();
+                return;
+            }
+            engine_error_text = "Failed to resolve name " + name;
+            console.log(engine_error_text);
+            if (engine_panels.error_text) {
+                document.getElementById(engine_panels.error_text).innerHTML = build_error_text(engine_error_text);
+            }
+        });
     }
 
     // Resolve image coordinates from Sesame database using name
@@ -1594,61 +1736,59 @@ function StartAstroMosaicViewerEngine(
         // var resolver_url = "http://simbad.cfa.harvard.edu/simbad/sim-id?output.format=ASCII&Ident=";
 
         // Sesame uses Simbad, NED and Vizier for resolving. Best documented interface.
-        var resolver_url = "https://cdsweb.u-strasbg.fr/cgi-bin/nph-sesame/-oxp/SNV?";
-
-        resolver_url = resolver_url + image_target.replace(/ /g, "+");
+        // Tried in order; the second is the CfA Harvard mirror (the one astropy
+        // falls back to), used when the CDS Strasbourg host is down.
+        var resolver_urls = [
+            "https://cdsweb.u-strasbg.fr/cgi-bin/nph-sesame/-oxp/SNV?",
+            "https://vizier.cfa.harvard.edu/cgi-bin/nph-sesame/-oxp/SNV?"
+        ];
+        var name_to_resolve = image_target;
+        var encoded_name = image_target.replace(/ /g, "+");
 
         if (engine_panels.error_text) {
             var waitingTimeout = setTimeout(function() {
-                                    document.getElementById(engine_panels.error_text).innerHTML = "Resolving name..."; 
+                                    document.getElementById(engine_panels.error_text).innerHTML = "Resolving name...";
                                 }, 1000);
         }
 
-        fetch(resolver_url)
-            .then(
-                function(response) {
-                    if (response.status !== 200) {
-                        clearTimeout(waitingTimeout);
-                        console.log('Problem accessing Sesame name resolver. Status Code: ' + response.status);
-                        if (resolveNameFromCatalogs(image_target)) {
-                            EngineViewImageByType();
-                        } else {
-                            engine_error_text = 'Sesame and local name resolve failed';
-                            if (engine_panels.error_text) {
-                                document.getElementById(engine_panels.error_text).innerHTML = build_error_text(engine_error_text);
-                            }
-                            return;
-                        }
-                    }
-                    response.text().then(function(text) {
-                        clearTimeout(waitingTimeout);
-                        if (find_coordinates(text)) {
-                            EngineViewImageByType();
-                        } else if (resolveNameFromCatalogs(image_target)) {
-                            EngineViewImageByType();
-                        } else {
-                            engine_error_text = "Failed to resolve name " + image_target;
-                            console.log(engine_error_text);
-                            if (engine_panels.error_text) {
-                                document.getElementById(engine_panels.error_text).innerHTML = build_error_text(engine_error_text);
-                            }
-                        }
-                    })
-                }
-            )
-            .catch(function(err) {
-                console.log('Problem accessing Sesame name resolver. Fetch Error :' + err);
+        // Ask resolver n. A refused connection, a timeout, an HTTP error or an
+        // answer without coordinates moves on to the next one; after the last,
+        // fall back to the loaded catalogs and this server's local database.
+        function trySesame(n)
+        {
+            if (n >= resolver_urls.length) {
                 clearTimeout(waitingTimeout);
-                if (resolveNameFromCatalogs(image_target)) {
-                    EngineViewImageByType();
-                } else {
-                    engine_error_text = 'Sesame and local name resolve failed';
-                    if (engine_panels.error_text) {
-                        document.getElementById(engine_panels.error_text).innerHTML = build_error_text(engine_error_text);
-                    }
-                }
+                resolveNameFallback(name_to_resolve);
+                return;
             }
-        );
+            var controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
+            var abortTimer = controller ? setTimeout(function() { controller.abort(); }, 6000) : null;
+            fetch(resolver_urls[n] + encoded_name, controller ? { signal: controller.signal } : undefined)
+                .then(function(response) {
+                    if (response.status !== 200) {
+                        throw new Error("status " + response.status);
+                    }
+                    return response.text();
+                })
+                .then(function(text) {
+                    clearTimeout(abortTimer);
+                    if (find_coordinates(text)) {
+                        clearTimeout(waitingTimeout);
+                        EngineViewImageByType();
+                    } else {
+                        // find_coordinates() may have changed image_target
+                        image_target = name_to_resolve;
+                        trySesame(n + 1);
+                    }
+                })
+                .catch(function(err) {
+                    clearTimeout(abortTimer);
+                    console.log('Problem accessing Sesame name resolver ' + resolver_urls[n] + ' :' + err);
+                    image_target = name_to_resolve;
+                    trySesame(n + 1);
+                });
+        }
+        trySesame(0);
     }
 
     // Remove leading, trailing and duplicate spaces
@@ -1974,7 +2114,7 @@ function StartAstroMosaicViewerEngine(
         }
         if (A) {
             document.getElementById(engine_panels.aladin_panel).innerHTML = "";
-            aladin = A.aladin('#'+engine_panels.aladin_panel, {survey: "P/DSS2/color", fov:aladin_fov, target:aladin_target,
+            aladin = A.aladin('#'+engine_panels.aladin_panel, {survey: dssSurvey(), fov:aladin_fov, target:aladin_target,
                             showReticle:false, showZoomControl:false, showFullscreenControl:fullscreen, 
                             showLayersControl:layers, showGotoControl:false, 
                             showControl: false, cooFrame: "J2000", showFrame: false,
@@ -2031,14 +2171,117 @@ function StartAstroMosaicViewerEngine(
         return aladin;
     }
 
-    function createMosaicTableElement(txt)
+    /* Builds an SVG diagram of the mosaic grid sized to nRA x nDec, showing
+     * for each panel: capture order number, panel code, and RA/Dec center.
+     * Arrows show the actual capture order (row-major, no alternating
+     * direction), matching Seestar.mosaic_thread_fn in the device backend.
+     *
+     * panel_radec is indexed [x][y] using the engine's own coordinate scan
+     * order, which runs RA high-to-low and Dec high-to-low -- the reverse
+     * of the device's panel index order (which starts at RA-low/Dec-low).
+     * deviceRA/deviceDec (1-based) are converted to that engine index via
+     * engineX = nRA - deviceRA, engineY = nDec - deviceDec so the panel
+     * code and coordinate shown always describe the same physical panel.
+     */
+    function buildMosaicOrderDiagramSvg(nRA, nDec, panel_radec)
     {
-        var tabdata = document.createElement("TD");
-        var celltext = document.createTextNode(txt);
-        tabdata.style.border = "1px solid #dddddd";
-        tabdata.style.padding = "4px";
-        tabdata.appendChild(celltext);
-        return tabdata;
+        var gap = 10;
+        var maxWidth = 640;
+        var cellSize = Math.floor((maxWidth - gap * (nRA - 1)) / nRA);
+        cellSize = Math.max(36, Math.min(90, cellSize));
+
+        var marginLeft = 20;
+        var marginTop = 20;
+        var loopMargin = Math.max(15, gap * 1.5);
+        var leftLoopX = Math.max(4, marginLeft - 10);
+
+        var orderFontSize = Math.max(11, Math.min(20, Math.floor(cellSize * 0.28)));
+        var codeFontSize = Math.max(8, Math.min(11, Math.floor(cellSize * 0.16)));
+        var radecFontSize = Math.max(7, Math.min(10, Math.floor(cellSize * 0.13)));
+        var showRadec = cellSize >= 46;
+
+        var gridWidth = nRA * cellSize + (nRA - 1) * gap;
+        var gridHeight = nDec * cellSize + (nDec - 1) * gap;
+        var svgWidth = marginLeft + gridWidth + loopMargin + 10;
+        var svgHeight = marginTop + gridHeight + marginTop;
+
+        var markerId = "mosaicOrderArrowLiveGrid";
+        var rects = [];
+        var texts = [];
+        var arrows = [];
+
+        function cellX(col) { return marginLeft + col * (cellSize + gap); }
+        function cellY(displayRow) { return marginTop + displayRow * (cellSize + gap); }
+
+        // captureRow 0 is the first Dec row imaged (RA-low/Dec-low, panel
+        // "11"). Drawn at the BOTTOM of the diagram, since Dec increases
+        // upward (sky-chart / graph convention) -- Dec-low belongs at the
+        // bottom, not the top. Capture then proceeds upward row by row.
+        for (var captureRow = 0; captureRow < nDec; captureRow++) {
+            var deviceDec = captureRow + 1;
+            var displayRow = nDec - 1 - captureRow;
+            for (var col = 0; col < nRA; col++) {
+                var deviceRA = col + 1;
+                var engineX = nRA - deviceRA;
+                var engineY = nDec - deviceDec;
+                var x = cellX(col);
+                var y = cellY(displayRow);
+                var cx = x + cellSize / 2;
+                var orderNum = captureRow * nRA + col + 1;
+                var panelCode = "" + deviceRA + deviceDec;
+
+                rects.push('<rect x="' + x + '" y="' + y + '" width="' + cellSize + '" height="' + cellSize +
+                    '" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.35"></rect>');
+
+                var orderY = showRadec ? (y + cellSize * 0.32) : (y + cellSize * 0.42);
+                texts.push('<text x="' + cx + '" y="' + orderY + '" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="' +
+                    orderFontSize + '" fill="currentColor">' + orderNum + '</text>');
+
+                var codeY = orderY + orderFontSize * 0.9;
+                texts.push('<text x="' + cx + '" y="' + codeY + '" text-anchor="middle" font-family="sans-serif" font-size="' +
+                    codeFontSize + '" fill="currentColor" opacity="0.75">panel ' + panelCode + '</text>');
+
+                if (showRadec) {
+                    var radec = (panel_radec[engineX] && panel_radec[engineX][engineY] !== undefined) ? panel_radec[engineX][engineY] : "";
+                    var radecY = codeY + codeFontSize + 2;
+                    texts.push('<text x="' + cx + '" y="' + radecY + '" text-anchor="middle" font-family="sans-serif" font-size="' +
+                        radecFontSize + '" fill="currentColor" opacity="0.65">' + radec + '</text>');
+                }
+
+                if (col < nRA - 1) {
+                    var midY = y + cellSize / 2;
+                    arrows.push('<line x1="' + (x + cellSize) + '" y1="' + midY + '" x2="' + (x + cellSize + gap - 2) + '" y2="' + midY +
+                        '" stroke="currentColor" stroke-width="2" marker-end="url(#' + markerId + ')"></line>');
+                }
+            }
+            if (captureRow < nDec - 1) {
+                // Next captured row is drawn ABOVE this one (smaller
+                // displayRow / smaller y), since capture proceeds upward.
+                var nextDisplayRow = displayRow - 1;
+                var rightEdge = marginLeft + gridWidth;
+                var loopX = rightEdge + loopMargin;
+                var curMidY = cellY(displayRow) + cellSize / 2;
+                var nextMidY = cellY(nextDisplayRow) + cellSize / 2;
+                var betweenY = cellY(displayRow) - gap / 2;
+                var d = 'M' + rightEdge + ',' + curMidY +
+                        ' L' + loopX + ',' + curMidY +
+                        ' L' + loopX + ',' + betweenY +
+                        ' L' + leftLoopX + ',' + betweenY +
+                        ' L' + leftLoopX + ',' + nextMidY +
+                        ' L' + (marginLeft - 2) + ',' + nextMidY;
+                arrows.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#' + markerId + ')"></path>');
+            }
+        }
+
+        return '<svg viewBox="0 0 ' + svgWidth + ' ' + svgHeight + '" width="' + svgWidth + '" height="' + svgHeight +
+            '" style="max-width:none;height:auto;" role="img" aria-label="Mosaic panel capture order and coordinates for a ' +
+            nRA + ' by ' + nDec + ' grid.">' +
+            '<defs><marker id="' + markerId + '" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">' +
+            '<path d="M0,0 L10,5 L0,10 z" fill="currentColor"></path></marker></defs>' +
+            '<g>' + rects.join('') + '</g>' +
+            '<g>' + texts.join('') + '</g>' +
+            '<g>' + arrows.join('') + '</g>' +
+            '</svg>';
     }
 
     function amISOdatestring(amdate)
@@ -2183,31 +2426,8 @@ function StartAstroMosaicViewerEngine(
         }
         if (grid_type == "mosaic") {
             if (engine_panels.aladin_panel_text) {
-                document.getElementById(engine_panels.aladin_panel_text).innerHTML = panel_radec[1][1];
-                var tab = document.createElement("TABLE");
-                tab.style.width = "100%";
-                tab.style.borderCollapse="collapse";
-                var tabrow = document.createElement("TR");
-                tab.appendChild(tabrow);
-                var tabdata = createMosaicTableElement("");
-                tabrow.appendChild(tabdata);
-                var colnames = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-                for (var x = 0; x < grid_size_x; x++) {
-                    var tabdata = createMosaicTableElement(colnames[x]);
-                    tabrow.appendChild(tabdata);
-                }
-                for (var y = 0; y < grid_size_y; y++) {
-                    var tabrow = document.createElement("TR");
-                    tab.appendChild(tabrow);
-                    var tabdata = createMosaicTableElement(y+1);
-                    tabrow.appendChild(tabdata);
-                    for (var x = 0; x < grid_size_x; x++) {
-                        var tabdata = createMosaicTableElement(panel_radec[x][y]);
-                        tabrow.appendChild(tabdata);
-                    }
-                }
-                document.getElementById(engine_panels.aladin_panel_text).innerHTML = "";
-                document.getElementById(engine_panels.aladin_panel_text).appendChild(tab);
+                document.getElementById(engine_panels.aladin_panel_text).innerHTML =
+                    buildMosaicOrderDiagramSvg(grid_size_x, grid_size_y, panel_radec);
             }
         } else {
             if (engine_view_type == "all" || engine_view_type == "embedded") {
@@ -2563,7 +2783,7 @@ function StartAstroMosaicViewerEngine(
                     document.getElementById(panel_id).style.height = "300px";
                 }
                 if (A) {
-                    engine_data.aladinarr[i] = A.aladin('#'+panel_id, {survey: "P/DSS2/color", fov:engine_params.am_fov_x, target: aladin_target_str,
+                    engine_data.aladinarr[i] = A.aladin('#'+panel_id, {survey: dssSurvey(), fov:engine_params.am_fov_x, target: aladin_target_str,
                                                 showReticle:false, showZoomControl:false, showFullscreenControl:false, 
                                                 showLayersControl:false, showGotoControl:false,
                                                 showControl: false, cooFrame: "J2000", showFrame: false});
@@ -2618,7 +2838,7 @@ function StartAstroMosaicViewerEngine(
                 document.getElementById(panel_id).style.height = "300px";
             }
             if (A) {
-                engine_data.aladinarr[i] = A.aladin('#'+panel_id, {survey: "P/DSS2/color", fov:engine_params.am_fov_x, target: radec,
+                engine_data.aladinarr[i] = A.aladin('#'+panel_id, {survey: dssSurvey(), fov:engine_params.am_fov_x, target: radec,
                                             showReticle:false, showZoomControl:false, showFullscreenControl:false, 
                                             showLayersControl:false, showGotoControl:false,
                                             showControl: false, cooFrame: "J2000", showFrame: false});

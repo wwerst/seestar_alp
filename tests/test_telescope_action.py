@@ -396,3 +396,213 @@ def test_connected_and_command_responder_paths():
     for cls in [telescope.commandblind, telescope.commandbool, telescope.commandstring]:
         with pytest.raises(TypeError):
             cls().on_put(req_cmd, DummyResp(), devnum=1)
+
+
+@pytest.fixture
+def horizon_file(monkeypatch, tmp_path):
+    from astropy.utils import iers
+
+    from device import horizon
+    from device.config import Config
+
+    monkeypatch.setattr(iers.conf, "auto_download", False)
+    path = tmp_path / "site.hrz"
+    path.write_text("0 90\n")  # every target is hidden, whatever the time
+    monkeypatch.setattr(Config, "horizon_file", str(path))
+    monkeypatch.setattr(Config, "horizon_skip_hidden_targets", True)
+    monkeypatch.setattr(Config, "horizon_margin", 1.5)
+    monkeypatch.setattr(Config, "init_lat", 44.06)
+    monkeypatch.setattr(Config, "init_long", 0.65)
+    horizon._cache.update(key=None, profile=None, error=None)
+    return path
+
+
+def _put_action(action_name, params, devnum=1):
+    set_shr_logger(logging.getLogger("test-telescope"))
+    device_exceptions.logger = DummyLogger()
+    telescope.seestar_dev.clear()
+    fake = FakeDevice(connected=True)
+    telescope.seestar_dev[1] = fake
+    resp = DummyResp()
+    telescope.action().on_put(DummyReq(action_name, params), resp, devnum=devnum)
+    payload = json.loads(resp.text)
+    assert payload["ErrorNumber"] == 0, payload
+    assert fake.calls == []  # site-level: nothing asked of the scope
+    return payload["Value"]
+
+
+def test_action_get_horizon(horizon_file):
+    value = _put_action("get_horizon", {})
+    assert value["file"] == str(horizon_file)
+    assert value["error"] is None
+    assert value["points"] == [[0.0, 90.0]]
+    assert len(value["limits_5deg"]) == 72
+    assert value["skip_hidden_targets"] is True
+    assert value["margin"] == 1.5
+
+
+def test_action_check_target_visibility(horizon_file):
+    value = _put_action(
+        "check_target_visibility",
+        {"ra": "00:42:44", "dec": "+41:16:09", "is_j2000": True},
+    )
+    assert value["horizon"] == 90
+    assert value["margin"] == 1.5
+    assert value["visible"] is False
+    assert 0 <= value["azimuth"] < 360
+    assert value["horizon_error"] is None
+
+
+def _put_action_error(action_name, params, devnum=1):
+    set_shr_logger(logging.getLogger("test-telescope"))
+    device_exceptions.logger = DummyLogger()
+    telescope.seestar_dev.clear()
+    fake = FakeDevice(connected=True)
+    telescope.seestar_dev[1] = fake
+    resp = DummyResp()
+    telescope.action().on_put(DummyReq(action_name, params), resp, devnum=devnum)
+    payload = json.loads(resp.text)
+    assert fake.calls == []
+    return payload["ErrorNumber"], payload["ErrorMessage"]
+
+
+def test_action_check_target_visibility_without_location(horizon_file, monkeypatch):
+    from device.config import Config
+
+    monkeypatch.setattr(Config, "init_lat", 0)
+    monkeypatch.setattr(Config, "init_long", 0)
+    number, message = _put_action_error(
+        "check_target_visibility", {"ra": 0.7122, "dec": 41.269}
+    )
+    assert number == 0x402  # ValueNotSet
+    assert "site location not set" in message
+
+
+@pytest.mark.parametrize(
+    "params, detail",
+    [
+        ({"dec": 41.269}, "missing parameter(s): ra"),
+        ({"ra": "00:42:44"}, "missing parameter(s): dec"),
+        ({"ra": "north", "dec": "+41:16:09"}, "unreadable coordinates"),
+    ],
+)
+def test_action_check_target_visibility_invalid_target(horizon_file, params, detail):
+    number, message = _put_action_error("check_target_visibility", params)
+    assert number == 0x401  # InvalidValue
+    assert detail in message
+
+
+class _RaisingCallback:
+    def fireOnEvents(self):
+        return ["action_*"]
+
+    def eventFired(self, cur_dev, payload):
+        raise RuntimeError("callback boom")
+
+
+def test_action_unknown_action_returns_not_implemented():
+    # Regression: the if/elif action chain had no else, so an unknown action
+    # left resp.text unset and returned an empty 200 instead of ASCOM
+    # ActionNotImplemented.
+    set_shr_logger(logging.getLogger("test-telescope"))
+    device_exceptions.logger = DummyLogger()
+    telescope.seestar_dev.clear()
+    telescope.seestar_dev[1] = FakeDevice(connected=True)
+
+    req = DummyReq("totally_unknown_action", {})
+    resp = DummyResp()
+    telescope.action().on_put(req, resp, devnum=1)
+
+    assert resp.text  # non-empty body (was empty 200)
+    payload = json.loads(resp.text)
+    assert payload["ErrorNumber"] != 0
+
+
+def test_action_callback_failure_does_not_clobber_success():
+    # Regression: a raising event-callback ran inside the success try and
+    # overwrote the success response with a DriverException.
+    set_shr_logger(logging.getLogger("test-telescope"))
+    device_exceptions.logger = DummyLogger()
+    telescope.seestar_dev.clear()
+    fake = FakeDevice(connected=True)
+    fake.event_callbacks = [_RaisingCallback()]
+    telescope.seestar_dev[1] = fake
+
+    req = DummyReq("get_event_state", {"event_name": "scheduler"})
+    resp = DummyResp()
+    telescope.action().on_put(req, resp, devnum=1)
+
+    payload = json.loads(resp.text)
+    assert payload["ErrorNumber"] == 0  # success preserved
+
+
+def test_action_non_dict_params_skip_callbacks_without_error():
+    # Regression: Parameters that parse to a non-dict (a JSON list) crashed the
+    # callback dispatch via **params and masked the success as a 0x500 error.
+    set_shr_logger(logging.getLogger("test-telescope"))
+    device_exceptions.logger = DummyLogger()
+    telescope.seestar_dev.clear()
+    fake = FakeDevice(connected=True)
+    fake.event_callbacks = [_RaisingCallback()]
+    telescope.seestar_dev[1] = fake
+
+    req = DummyReq("get_event_state", [1, 2, 3])
+    resp = DummyResp()
+    telescope.action().on_put(req, resp, devnum=1)
+
+    payload = json.loads(resp.text)
+    assert payload["ErrorNumber"] == 0
+
+
+def test_action_target_visibility_window(horizon_file):
+    value = _put_action(
+        "target_visibility_window",
+        {"ra": "00:42:44", "dec": "+41:16:09", "is_j2000": True},
+    )
+    assert value["state"] in {"rises_and_sets", "up_now", "circumpolar", "never_up"}
+    assert value["uses_horizon_profile"] is True
+    assert value["min_altitude_floor"] == 0.0
+
+
+def test_action_target_visibility_window_without_location(horizon_file, monkeypatch):
+    from device.config import Config
+
+    monkeypatch.setattr(Config, "init_lat", 0)
+    monkeypatch.setattr(Config, "init_long", 0)
+    number, message = _put_action_error(
+        "target_visibility_window", {"ra": 0.7122, "dec": 41.269}
+    )
+    assert number == 0x402  # ValueNotSet
+    assert "site location not set" in message
+
+
+def test_action_target_visibility_window_invalid_target(horizon_file):
+    number, message = _put_action_error(
+        "target_visibility_window", {"ra": "north", "dec": "+41:16:09"}
+    )
+    assert number == 0x401  # InvalidValue
+    assert "unreadable" in message
+
+
+def test_action_get_night_events(horizon_file):
+    value = _put_action("get_night_events", {})
+    assert set(value) >= {
+        "astronomical",
+        "nautical",
+        "civil",
+        "moonrise",
+        "moonset",
+        "moon_illumination",
+        "moon_phase",
+    }
+    assert 0.0 <= value["moon_illumination"] <= 1.0
+
+
+def test_action_get_night_events_without_location(horizon_file, monkeypatch):
+    from device.config import Config
+
+    monkeypatch.setattr(Config, "init_lat", 0)
+    monkeypatch.setattr(Config, "init_long", 0)
+    number, message = _put_action_error("get_night_events", {})
+    assert number == 0x402  # ValueNotSet
+    assert "site location not set" in message

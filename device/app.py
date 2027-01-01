@@ -55,7 +55,8 @@
 import sys
 import traceback
 import inspect
-from wsgiref.simple_server import WSGIRequestHandler, make_server
+from socketserver import ThreadingMixIn
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 # -- isort wants the above line to be blank --
 # Controller classes (for routing)
@@ -115,6 +116,17 @@ class LoggingWSGIRequestHandler(WSGIRequestHandler):
         ##TODO## on non-200s, per Wireshark. So crazy!
         # if args[1] != '200':  # Log this only on non-200 responses
         #    log.logger.info(f'{self.client_address[0]} <- {format%args}')
+
+
+class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
+    """Serve each Alpaca API request on its own thread. Plain wsgiref
+    WSGIServer handles one request at a time, so every classic-UI action
+    that calls into this server (get_device_state, get_event_state,
+    goto_target, etc. -- nearly every page render) serialized behind
+    whichever request was in flight, even after front/app.py's own server
+    was made threaded for the same reason."""
+
+    daemon_threads = True
 
 
 # -----------------------
@@ -250,6 +262,9 @@ class DeviceMain:
                 4700,
                 dev["device_num"],
             )
+            # Refuse nonzero motor writes in the service startup/shutdown
+            # window, including raw RPCs before the first watchdog reading.
+            controller._motion.require_monitor = True
             # Don't start the imaging or log collector if this is a simulator
             simulator = dev.get("simulator", False)
             if not simulator:
@@ -309,7 +324,9 @@ class DeviceMain:
         )
         falc_app.add_route("/setup", setup.svrsetup())
         falc_app.add_route(
-            f"/setup/v{API_VERSION}/rotator/{{devnum}}/setup", setup.devsetup()
+            # This is a telescope server; the device setup path must match.
+            f"/setup/v{API_VERSION}/telescope/{{devnum}}/setup",
+            setup.devsetup(),
         )
 
         #
@@ -326,6 +343,7 @@ class DeviceMain:
                 Config.ip_address,
                 Config.port,
                 falc_app,
+                server_class=ThreadingWSGIServer,
                 handler_class=LoggingWSGIRequestHandler,
             )
             logger.info(

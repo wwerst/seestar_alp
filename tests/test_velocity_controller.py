@@ -19,6 +19,7 @@ import pytest
 
 from device.velocity_controller import (
     _motor_stop_on_exit,
+    MotionCommandError,
     set_tracking,
     unwrap_az_series,
 )
@@ -62,30 +63,25 @@ def test_motor_stop_on_exit_runs_on_exception_and_propagates():
     ]
 
 
-def test_motor_stop_on_exit_swallows_cleanup_failure():
-    """If the motor-stop ITSELF fails, the cleanup must not raise — the
-    original exception (if any) must propagate untouched, and a warning
-    is logged."""
+def test_motor_stop_on_exit_reports_cleanup_failure():
     cli = _FakeCli(raise_on="scope_speed_move")
-
-    # Clean path: cleanup raises but is swallowed.
-    with _motor_stop_on_exit(cli):
-        pass
+    with pytest.raises(MotionCommandError, match="motor-stop"):
+        with _motor_stop_on_exit(cli):
+            pass
     # We expect the call to have been attempted.
     assert cli.calls == [
         ("scope_speed_move", {"speed": 0, "angle": 0, "dur_sec": 1}),
     ]
 
 
-def test_motor_stop_on_exit_swallows_cleanup_failure_on_exception(caplog):
-    """When BOTH the body raises AND the cleanup raises, the body's
-    exception must propagate (the cleanup failure is logged, not
-    re-raised)."""
+def test_motor_stop_on_exit_reports_both_failures(caplog):
+    """When both fail, retain the primary exception and report the failed stop."""
     cli = _FakeCli(raise_on="scope_speed_move")
     with caplog.at_level(logging.WARNING, logger="device.velocity_controller"):
-        with pytest.raises(RuntimeError, match="primary"):
+        with pytest.raises(MotionCommandError, match="primary.*motor-stop") as error:
             with _motor_stop_on_exit(cli):
                 raise RuntimeError("primary")
+    assert isinstance(error.value.__cause__, RuntimeError)
     # The cleanup attempt was made.
     assert cli.calls == [
         ("scope_speed_move", {"speed": 0, "angle": 0, "dur_sec": 1}),
@@ -107,7 +103,7 @@ def test_motor_stop_bypasses_sun_safety_lockout(monkeypatch):
     from device import sun_safety as ss
 
     # Force the locked-out predicate to True.
-    monkeypatch.setattr(ss, "sun_safety_is_locked_out", lambda: True)
+    monkeypatch.setattr(ss, "sun_safety_is_locked_out", lambda tid=None: True)
 
     cli = _FakeCli()
     with _motor_stop_on_exit(cli):

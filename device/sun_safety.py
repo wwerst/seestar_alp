@@ -23,9 +23,9 @@ import logging
 import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 import ephem
 
@@ -90,8 +90,71 @@ _UNSET_LOCATION_EPS_DEG = 1e-6
 
 def _location_is_unset(lat_deg: float, lon_deg: float) -> bool:
     return (
-        abs(lat_deg) < _UNSET_LOCATION_EPS_DEG
-        and abs(lon_deg) < _UNSET_LOCATION_EPS_DEG
+        not -90 <= lat_deg <= 90
+        or not -180 <= lon_deg <= 180
+        or (
+            abs(lat_deg) < _UNSET_LOCATION_EPS_DEG
+            and abs(lon_deg) < _UNSET_LOCATION_EPS_DEG
+        )
+    )
+
+
+def scope_site(telescope_id, frame=None):
+    """Prefer the startup site for this scope over shared installation defaults."""
+    from device.scope_state import scope_config
+    from device.config import Config
+
+    location = frame if hasattr(frame, "lat") else getattr(frame, "location", None)
+    if location is not None:
+        return _Site(float(location.lat.deg), float(location.lon.deg))
+    cfg = scope_config(telescope_id)
+    return _Site(
+        float(cfg.get("init_lat", Config.init_lat)),
+        float(cfg.get("init_long", Config.init_long)),
+    )
+
+
+def sun_options(site):
+    from device.config import Config
+
+    return dict(
+        lat_deg=site.lat_deg,
+        lon_deg=site.lon_deg,
+        min_separation_deg=float(Config.sun_avoidance_min_sep_deg),
+        alt_threshold_deg=float(Config.sun_avoidance_alt_threshold_deg),
+    )
+
+
+def monitor_options(telescope_id):
+    """Use the same runtime site and thresholds in a managed session."""
+    monitor = get_sun_monitor(telescope_id)
+    if monitor is None or monitor._site_reader is None:
+        return {}
+    return sun_options(monitor._site_reader())
+
+
+def rotate_pointing(frame, az_deg, el_deg, *, to_mount=False):
+    """Rotate ENU unit vectors. A proper rotation preserves angular distance."""
+    import numpy as np
+
+    if not math.isfinite(az_deg) or not -90 <= el_deg <= 90:
+        raise ValueError("invalid pointing")
+    r = np.asarray(frame.topo_to_mount, dtype=float)
+    if (
+        r.shape != (3, 3)
+        or not np.isfinite(r).all()
+        or not np.allclose(r.T @ r, np.eye(3), atol=1e-8, rtol=0)
+        or np.linalg.det(r) <= 0
+    ):
+        raise ValueError("invalid calibration rotation")
+    az, el = map(math.radians, (az_deg, el_deg))
+    east, north, up = (r if to_mount else r.T) @ (
+        math.cos(el) * math.sin(az),
+        math.cos(el) * math.cos(az),
+        math.sin(el),
+    )
+    return math.degrees(math.atan2(east, north)) % 360, math.degrees(
+        math.atan2(up, math.hypot(east, north))
     )
 
 
@@ -161,6 +224,13 @@ def is_sun_safe(
     allowing a sun-pointing slew.
     """
     site = _site_from_config_or(lat_deg, lon_deg)
+    if (
+        not math.isfinite(target_az_deg)
+        or not -90 <= target_el_deg <= 90
+        or not 0 < min_separation_deg <= 180
+        or not -90 <= alt_threshold_deg <= 90
+    ):
+        return False, "sun_avoidance: invalid pointing or protection settings"
     if _location_is_unset(site.lat_deg, site.lon_deg):
         return False, (
             "sun_avoidance: observer location is not set (lat/long = 0,0); "
@@ -172,6 +242,8 @@ def is_sun_safe(
         lon_deg=site.lon_deg,
         when=when,
     )
+    if not math.isfinite(sun_az) or not -90 <= sun_alt <= 90:
+        return False, "sun_avoidance: invalid sun position"
     if sun_alt < alt_threshold_deg:
         return True, ""
     sep = angular_separation(target_az_deg, target_el_deg, sun_az, sun_alt)
@@ -180,6 +252,107 @@ def is_sun_safe(
             f"sun_avoidance: separation {sep:.1f}° < cone {min_separation_deg:.1f}° "
             f"(sun alt {sun_alt:.1f}°, sun az {sun_az:.1f}°)"
         )
+    return True, ""
+
+
+# Upper bound on the number of samples `sample_azel_segment` will produce.
+# A legitimate slew or jog is at most a few hundred degrees (a few hundred
+# samples at the default 2° step); anything beyond this is a bad input, and
+# raising lets callers fail closed instead of looping for a long time.
+_MAX_PATH_SAMPLES = 20000
+
+
+def sample_azel_segment(
+    start_az_deg: float,
+    start_el_deg: float,
+    d_az_deg: float,
+    d_el_deg: float,
+    *,
+    step_deg: float = 2.0,
+) -> list[tuple[float, float]]:
+    """Sample a straight (az, el) segment, endpoints included.
+
+    The segment starts at ``(start_az_deg, start_el_deg)`` and moves by the
+    SIGNED deltas ``d_az_deg`` / ``d_el_deg``, so the caller picks the
+    azimuth direction (e.g. the wrap-aware delta a trajectory planner
+    chose). Consecutive samples are at most ``step_deg`` apart in each
+    coordinate. Returned az is wrapped to [0, 360); el is clamped to
+    [-90, 90].
+
+    Pure helper: raises ``ValueError`` on a non-finite input, a
+    non-positive ``step_deg`` or an absurdly long segment, so a caller
+    doing a safety check can fail closed.
+    """
+    values = (
+        float(start_az_deg),
+        float(start_el_deg),
+        float(d_az_deg),
+        float(d_el_deg),
+        float(step_deg),
+    )
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError(f"sample_azel_segment: non-finite input {values!r}")
+    az0, el0, d_az, d_el, step = values
+    if step <= 0.0:
+        raise ValueError(f"sample_azel_segment: step_deg must be > 0, got {step}")
+    n = max(1, int(math.ceil(max(abs(d_az), abs(d_el)) / step)))
+    if n > _MAX_PATH_SAMPLES:
+        raise ValueError(
+            f"sample_azel_segment: segment needs {n} samples "
+            f"(> {_MAX_PATH_SAMPLES}); refusing"
+        )
+    points: list[tuple[float, float]] = []
+    for i in range(n + 1):
+        frac = i / n
+        az = (az0 + d_az * frac) % 360.0
+        el = max(-90.0, min(90.0, el0 + d_el * frac))
+        points.append((az, el))
+    return points
+
+
+def path_is_sun_safe(
+    points: Iterable[tuple[float, float]],
+    *,
+    lat_deg: Optional[float] = None,
+    lon_deg: Optional[float] = None,
+    when: Optional[datetime] = None,
+    min_separation_deg: float = DEFAULT_MIN_SEPARATION_DEG,
+    alt_threshold_deg: float = DEFAULT_ALT_THRESHOLD_DEG,
+) -> tuple[bool, str]:
+    """Return ``(safe, reason)`` for a whole path of sky ``(az_deg, alt_deg)``.
+
+    Same keyword parameters and return convention as :func:`is_sun_safe`,
+    which it calls for every point (so it fails CLOSED on an unset site the
+    same way, and propagates the same exceptions). The path is unsafe if
+    ANY point is unsafe; the reason names the first offending point.
+    ``when`` is pinned once (default UTC now) so every point is judged
+    against the same sun position.
+
+    Also fails closed (returns unsafe) on an empty path or a non-finite
+    point: there is nothing trustworthy to verify.
+    """
+    pts = list(points)
+    if not pts:
+        return False, "sun_avoidance: empty path; nothing to verify"
+    if when is None:
+        when = datetime.now(tz=timezone.utc)
+    for az, el in pts:
+        az_f = float(az)
+        el_f = float(el)
+        if not (math.isfinite(az_f) and math.isfinite(el_f)):
+            return False, f"sun_avoidance: non-finite path point ({az!r}, {el!r})"
+        safe, reason = is_sun_safe(
+            az_f % 360.0,
+            el_f,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            when=when,
+            min_separation_deg=min_separation_deg,
+            alt_threshold_deg=alt_threshold_deg,
+        )
+        if not safe:
+            where = f"az={az_f % 360.0:.1f}° el={el_f:.1f}°"
+            return False, f"{reason} at path point {where}"
     return True, ""
 
 
@@ -198,6 +371,37 @@ class SunSafetyLocked(RuntimeError):
 _SPEED_PER_DEG_PER_SEC = 237.0
 
 
+def jog_path_points(
+    az_deg: float,
+    el_deg: float,
+    angle_deg: float,
+    speed: float,
+    dur_s: float,
+    *,
+    step_deg: float = 2.0,
+) -> list[tuple[float, float]]:
+    """Forward-simulate one ``scope_speed_move`` burst as sampled (az, el) points.
+
+    Uses the same model as :func:`compute_jog_angle`: travel
+    ``speed / 237 * dur_s`` degrees along ``angle_deg`` (0° = +az,
+    90° = +el), starting at ``(az_deg, el_deg)``. Points come from
+    :func:`sample_azel_segment` (start and end included).
+
+    A negative travel (negative speed or duration) has no documented
+    firmware meaning, so the path in BOTH directions is returned; a safety
+    check over it is then conservative. Raises ``ValueError`` on bad input
+    (see :func:`sample_azel_segment`).
+    """
+    travel = float(speed) / _SPEED_PER_DEG_PER_SEC * float(dur_s)
+    rad = math.radians(float(angle_deg))
+    d_az = abs(travel) * math.cos(rad)
+    d_el = abs(travel) * math.sin(rad)
+    points = sample_azel_segment(az_deg, el_deg, d_az, d_el, step_deg=step_deg)
+    if travel < 0.0:
+        points += sample_azel_segment(az_deg, el_deg, -d_az, -d_el, step_deg=step_deg)
+    return points
+
+
 def compute_jog_angle(
     mount_az_deg: float,
     mount_el_deg: float,
@@ -208,79 +412,81 @@ def compute_jog_angle(
     jog_duration_s: float = 6.0,
     min_separation_deg: float = DEFAULT_MIN_SEPARATION_DEG,
     safety_margin_deg: float = 5.0,
-) -> int:
-    """Pick the `speed_move` angle that drives the mount AWAY from the sun.
+    cumulative_az_deg: float | None = 0.0,
+    az_bounds: tuple[float, float] = (-435, 435),
+    el_bounds: tuple[float, float] = (-85, 85),
+) -> int | None:
+    """Plan in encoder coordinates, with the Sun rotated into the same frame.
 
-    Angle convention (matches firmware + `streaming_controller.track`):
-    - 0°   = pure +azimuth motion
-    - 90°  = pure +elevation motion
-    - 180° = pure -azimuth motion
-    - 270° = pure -elevation motion
-
-    Algorithm — two-pass selection over candidate directions
-    [primary-reverse-of-sun, +el (90°), −el (270°), +az (0°), −az (180°)]:
-      1. First, return the highest-priority candidate whose forward-
-         simulated separation from the sun reaches
-         ``min_separation_deg + safety_margin_deg`` (absolute cone-exit
-         with cushion). With the operational defaults (jog_speed=1440 ≈
-         6°/s × 6 s = 36° step against a 30° cone + 5° margin), the
-         primary direction satisfies this from anywhere inside the cone.
-      2. If no candidate clears the cone (shorter jog or worse geometry,
-         e.g. very near a pole), return the candidate with the LARGEST
-         predicted separation. The function never refuses; the monitor
-         re-trips on the next tick if still inside the cone.
-
-    Returns an integer angle in [0, 360).
+    Bound the entire sweep, including the initial tangent. Never clip an
+    endpoint to a limit. If cable position is unknown only vertical motion
+    is eligible. Return None when even a partial escape cannot be verified.
     """
-    daz_diff = wrap_pm180(sun_az_deg - mount_az_deg)
-    del_diff = sun_alt_deg - mount_el_deg
-    norm = math.hypot(daz_diff, del_diff)
+    if not (
+        0 < jog_speed <= 1440
+        and 0 < jog_duration_s
+        and 0 < min_separation_deg <= 180
+        and math.isfinite(mount_az_deg)
+        and math.isfinite(sun_az_deg)
+        and el_bounds[0] <= mount_el_deg <= el_bounds[1]
+        and -90 <= sun_alt_deg <= 90
+    ):
+        return None
+    step = jog_speed / _SPEED_PER_DEG_PER_SEC * jog_duration_s
+    if step >= 180:
+        return None
+    daz = wrap_pm180(mount_az_deg - sun_az_deg)
+    delta_el = mount_el_deg - sun_alt_deg
+    candidates = []
+    if math.hypot(daz, delta_el) > 1e-6:
+        candidates.append(round(math.degrees(math.atan2(delta_el, daz))) % 360)
+    candidates.extend((90, 270, 0, 180))
+    candidates.extend(range(0, 360, 15))
+    best = None
+    best_sep = angular_separation(mount_az_deg, mount_el_deg, sun_az_deg, sun_alt_deg)
+    solar_el = math.radians(sun_alt_deg)
+    for angle in dict.fromkeys(candidates):
+        a = math.radians(angle)
+        x, y = round(math.cos(a), 14), round(math.sin(a), 14)
+        el_end = mount_el_deg + step * y
+        if not el_bounds[0] <= el_end <= el_bounds[1]:
+            continue
+        if x and (
+            cumulative_az_deg is None
+            or not az_bounds[0] <= cumulative_az_deg <= az_bounds[1]
+            or not az_bounds[0] <= cumulative_az_deg + step * x <= az_bounds[1]
+        ):
+            continue
 
-    rate = jog_speed / _SPEED_PER_DEG_PER_SEC  # deg/s
-    step = rate * jog_duration_s  # total motion in degrees
-    target_sep = min_separation_deg + safety_margin_deg
-
-    def _new_sep(angle_deg: int) -> float:
-        """Forward-sim this angle; return predicted separation in degrees."""
-        rad = math.radians(angle_deg)
-        new_az = (mount_az_deg + step * math.cos(rad)) % 360.0
-        new_el = max(-90.0, min(90.0, mount_el_deg + step * math.sin(rad)))
-        return angular_separation(new_az, new_el, sun_az_deg, sun_alt_deg)
-
-    # Build candidate list in priority order. Primary first when the
-    # direction-to-sun is well-defined; otherwise fall straight to the
-    # axial fallbacks.
-    candidates: list[int] = []
-    if norm > 1e-6:
-        primary = int(
-            round((math.degrees(math.atan2(-del_diff, -daz_diff)) + 360.0) % 360.0)
-        )
-        candidates.append(primary)
-    candidates.extend([90, 270, 0, 180])
-
-    # Pass 1: first candidate that clears the cone with margin.
-    for c in candidates:
-        if _new_sep(c) >= target_sep:
-            return c
-
-    # Pass 2: best-effort — pick the candidate with the largest predicted
-    # separation. Always at least matches every other candidate, so this
-    # cannot decrease separation below the geometric maximum reachable
-    # within one jog.
-    best_angle = candidates[0]
-    best_sep = _new_sep(best_angle)
-    for c in candidates[1:]:
-        s = _new_sep(c)
-        if s > best_sep:
-            best_angle = c
-            best_sep = s
-    return best_angle
+        # d(cos(separation))/d(travel) must be nonpositive. Along a
+        # single axis it is sinusoidal, so endpoints suffice for <180°.
+        # For diagonal paths, bracket each short interval by the second
+        # derivative bound |d²(dot)/dt²| <= 3 (radians).
+        n = max(2, math.ceil(step / 0.25)) if x and y else 1
+        margin = 1.5 * math.radians(step / n) if n > 1 else 0
+        for i in range(n + 1):
+            el = math.radians(mount_el_deg + step * y * i / n)
+            az = math.radians(daz + step * x * i / n)
+            slope = y * math.cos(el) * math.sin(solar_el) - math.cos(solar_el) * (
+                y * math.sin(el) * math.cos(az) + x * math.cos(el) * math.sin(az)
+            )
+            if slope > 1e-12 - margin:
+                break
+        else:
+            sep = angular_separation(
+                mount_az_deg + step * x, el_end, sun_az_deg, sun_alt_deg
+            )
+            if sep > best_sep + 1e-7:
+                best, best_sep = angle, sep
+                if sep >= min_separation_deg + safety_margin_deg:
+                    return angle
+    return best
 
 
 # ---------- SunSafetyMonitor ---------------------------------------------
 
 
-# Signature of a "raw mount altaz reader". Returns sky (az_deg, alt_deg) or
+# A raw reader returns encoder (az_deg, alt_deg) or
 # None if the reading is unavailable / untrustworthy this tick (e.g. mount
 # disconnected, not plate-solved). Factoring this out keeps the monitor
 # independent of AlpacaClient/astropy at import time and testable with a
@@ -297,22 +503,10 @@ RawJogCommand = Callable[[int, int, int], None]
 class SunSafetyMonitor:
     """Always-on daemon that trips when the mount points inside the sun cone.
 
-    Started once per process (see `device/live_tracker_service.py`). Two
-    cadences: while the sun is below `alt_threshold_deg` it polls slowly
-    (default 60 s); when the sun rises above the threshold it polls at
-    the active cadence (default 2 s) and compares the mount's sky
-    pointing against the sun.
-
-    On a violation it:
-      1. Sets the emergency lockout event (blocks the wrapped speed_move).
-      2. Runs one jog at `jog_speed` / `jog_duration_s` in the direction
-         picked by `compute_jog_angle` — issued FIRST so the mount leaves
-         the cone immediately, before any slow teardown.
-      3. Calls `abort_active()` to stop in-flight tracking/calibration
-         (which may join worker threads and take several seconds).
-      4. Sleeps for jog_duration_s + margin, then clears the lockout
-         so the user can drive the mount again.
-      5. Leaves `last_trip` populated until the UI POSTs dismiss.
+    Each telescope has its own sensor, calibration and motion lockout.
+    Preempt before issuing a bounded emergency command. After aborting
+    managers, verify with fresh readings before any further command.
+    Only a confirmed safe observation can restore control.
     """
 
     def __init__(
@@ -331,8 +525,20 @@ class SunSafetyMonitor:
         tick_interval_dormant_s: float = 60.0,
         enabled: bool = True,
         jog_telescope_id: Optional[int] = None,
+        frame_reader=None,
+        site_reader=None,
+        travel_reader=None,
+        preempt=None,
     ) -> None:
         self._altaz_reader = altaz_reader
+        self._frame_reader = frame_reader
+        self._travel_reader = travel_reader
+        self._site_reader = site_reader
+        self._preempt = preempt
+        self._last_observation = None
+        self._verified_until = 0.0
+        self._fault = None
+        self._dormant = False
         self._jog_command = jog_command
         self._abort_active = abort_active
         # Which telescope the jog_command drives (the monitor senses and
@@ -418,7 +624,21 @@ class SunSafetyMonitor:
     # ---------- public state ----------
 
     def is_locked_out(self) -> bool:
-        return self._emergency_lockout.is_set()
+        return self._enabled and (
+            self._emergency_lockout.is_set()
+            or (
+                self._frame_reader is not None
+                and time.monotonic() >= self._verified_until
+            )
+        )
+
+    @property
+    def fault(self):
+        return self._fault
+
+    @property
+    def telescope_id(self):
+        return self._jog_telescope_id
 
     def last_trip(self) -> Optional[SafetyTrip]:
         with self._lock:
@@ -446,21 +666,7 @@ class SunSafetyMonitor:
                 self._tick()
             except Exception:
                 logger.exception("SunSafetyMonitor tick raised")
-            # Sleep interval depends on whether sun is above the
-            # activation threshold at the end of the tick. Cheap to
-            # recompute.
-            try:
-                _, sun_alt = compute_sun_altaz(
-                    lat_deg=self._lat_deg,
-                    lon_deg=self._lon_deg,
-                )
-                wait = (
-                    self._tick_active
-                    if sun_alt >= self._alt_threshold_deg
-                    else self._tick_dormant
-                )
-            except Exception:
-                wait = self._tick_active
+            wait = self._tick_dormant if self._dormant else self._tick_active
             self._stop_evt.wait(timeout=wait)
 
     def _warn_location_unset(self) -> None:
@@ -475,179 +681,172 @@ class SunSafetyMonitor:
             "NOT protecting the mount — set your site location in config."
         )
 
-    def _tick(self) -> None:
-        if not self._enabled or self._emergency_lockout.is_set():
-            return
-        site = _site_from_config_or(self._lat_deg, self._lon_deg)
+    def _observe(self):
+        self._dormant = False
+        site = (
+            self._site_reader()
+            if self._site_reader
+            else _site_from_config_or(self._lat_deg, self._lon_deg)
+        )
         if _location_is_unset(site.lat_deg, site.lon_deg):
-            # Fail closed: without a site we cannot trust the sun position.
-            # We can't compute a jog direction either, so log hard and skip;
-            # the is_sun_safe pre-flights refuse motion in the meantime.
             self._warn_location_unset()
-            return
-        sun_az, sun_alt = compute_sun_altaz(
-            lat_deg=site.lat_deg,
-            lon_deg=site.lon_deg,
+            raise ValueError("observer location is not set or invalid")
+        sun = compute_sun_altaz(lat_deg=site.lat_deg, lon_deg=site.lon_deg)
+        if not (
+            math.isfinite(sun[0])
+            and -90 <= sun[1] <= 90
+            and 0 < self._min_separation_deg <= 180
+            and -90 <= self._alt_threshold_deg <= 90
+        ):
+            raise ValueError("invalid sun or protection settings")
+        if sun[1] < self._alt_threshold_deg:
+            # Stay on the active cadence near sunrise.
+            self._dormant = sun[1] < self._alt_threshold_deg - 1
+            return None
+        # Production always supplies a calibrated frame. Pure geometry
+        # callers may supply readings that are already in the sky frame.
+        solar_encoder = (
+            rotate_pointing(self._frame_reader(), *sun, to_mount=True)
+            if self._frame_reader
+            else sun
         )
-        if sun_alt < self._alt_threshold_deg:
+        start = time.monotonic()
+        point = self._altaz_reader()
+        if (
+            point is None
+            or time.monotonic() - start > 2
+            or not math.isfinite(point[0])
+            or not -90 <= point[1] <= 90
+        ):
+            raise ValueError("missing, invalid or stale encoder reading")
+        self._last_observation = start
+        return point, sun, solar_encoder, angular_separation(*point, *solar_encoder)
+
+    def _verified(self):
+        interval = self._tick_dormant if self._dormant else self._tick_active
+        self._verified_until = time.monotonic() + interval + 2.0
+        self._fault = None
+        self._emergency_lockout.clear()
+
+    def _tick(self) -> None:
+        if not self._enabled:
             return
         try:
-            altaz = self._altaz_reader()
-        except Exception:
-            logger.warning("altaz_reader failed this tick", exc_info=True)
+            observation = self._observe()
+        except Exception as exc:
+            if self._verified_until and not self._emergency_lockout.is_set():
+                self._emergency_lockout.set()
+                self._preempt_motion()
+                self._stop_and_alarm(str(exc))
+                self._abort()
+            if self._fault is None:
+                self._fault = str(exc)
+            self._verified_until = 0.0
             return
-        if altaz is None:
-            return
-        mount_az, mount_el = altaz
-        sep = angular_separation(mount_az, mount_el, sun_az, sun_alt)
-        if sep >= self._min_separation_deg:
-            return
-        self._trigger_emergency(mount_az, mount_el, sun_az, sun_alt, sep)
+        if observation is None or observation[-1] >= self._min_separation_deg:
+            self._verified()
+        elif not self._emergency_lockout.is_set():
+            self._trigger_emergency(observation)
 
-    def _trigger_emergency(
-        self,
-        mount_az: float,
-        mount_el: float,
-        sun_az: float,
-        sun_alt: float,
-        sep: float,
-    ) -> None:
-        jog_angle = compute_jog_angle(
-            mount_az,
-            mount_el,
-            sun_az,
-            sun_alt,
-            jog_speed=self._jog_speed,
-            jog_duration_s=float(self._jog_duration_s),
-        )
-        trip = SafetyTrip(
-            when_utc=datetime.now(timezone.utc),
-            sun_az_deg=sun_az,
-            sun_alt_deg=sun_alt,
-            mount_az_deg=mount_az,
-            mount_el_deg=mount_el,
-            separation_deg=sep,
-            cone_deg=self._min_separation_deg,
-            jog_angle_deg=jog_angle,
-            jog_speed=self._jog_speed,
-            jog_duration_s=self._jog_duration_s,
-        )
-        logger.error(
-            "SUN SAFETY TRIP: sep=%.1f° < cone=%.1f° "
-            "(mount az=%.1f° el=%.1f°, sun az=%.1f° alt=%.1f°) — "
-            "jogging at speed=%d angle=%d° for %ds",
-            sep,
-            self._min_separation_deg,
-            mount_az,
-            mount_el,
-            sun_az,
-            sun_alt,
-            self._jog_speed,
-            jog_angle,
-            self._jog_duration_s,
-        )
+    def _preempt_motion(self):
+        if self._preempt:
+            try:
+                self._preempt()
+            except Exception:
+                logger.exception("Emergency preemption failed")
+
+    def _abort(self):
+        if self._abort_active:
+            try:
+                self._abort_active()
+            except Exception:
+                logger.exception("abort_active callback failed")
+
+    def _stop_and_alarm(self, reason):
         with self._lock:
-            self._last_trip = trip
-            self._trip_dismissed = False
+            self._jog_until_ts = 0
+        try:
+            self._jog_command(0, 0, 1)
+        except Exception:
+            logger.exception("Emergency motor stop was not confirmed")
+            reason += " (motor stop unconfirmed)"
+        self._fault = reason
+        message = f"Sun safety locked out: {reason}. Check the mount immediately."
+        logger.error(message)
+        with self._lock:
+            if self._last_trip:
+                self._last_trip = replace(self._last_trip, message=message)
+                self._trip_dismissed = False
 
-        # 1. Lock out lockout-aware speed_move calls from tracker/calibration.
+    def _trigger_emergency(self, observation):
         self._emergency_lockout.set()
+        self._preempt_motion()
+        aborted = False
         try:
-            attempts = 0
-            while True:
-                attempts += 1
-                # 2. Issue the jog FIRST (raw path — bypasses the wrapper) so
-                #    the mount leaves the cone immediately. Doing this before
-                #    abort_active() matters: abort joins worker threads
-                #    (seconds each), and we must not leave the optics pointed
-                #    at the sun for that whole window. Publish the jog window
-                #    so session-exit direct stops know not to cancel it.
-                with self._lock:
-                    self._jog_until_ts = time.time() + self._jog_duration_s + 0.5
-                try:
-                    self._jog_command(
-                        self._jog_speed,
-                        jog_angle,
-                        self._jog_duration_s,
-                    )
-                except Exception:
-                    logger.exception("jog_command raised — NOT retrying")
-                # 3. Stop any active session (first pass only). Its teardown
-                #    stop commands run on the raw channel and may land AFTER
-                #    our jog command, truncating it — that's why we re-sense
-                #    and re-jog below once the sessions are gone.
-                if attempts == 1 and self._abort_active is not None:
-                    try:
-                        self._abort_active()
-                    except Exception:
-                        logger.exception("abort_active callback failed")
-                # 4. Wait for the jog to complete, plus a small margin so any
-                #    caller that races back in can see us already done.
-                time.sleep(self._jog_duration_s + 0.5)
-                # 5. Verify we actually left the cone: a session teardown's
-                #    direct motor-stop can have cancelled the in-flight jog.
-                #    With sessions now aborted, a re-jog runs uncontested.
-                if attempts >= self._max_jog_attempts:
-                    logger.error(
-                        "SUN SAFETY: still inside the cone after %d jog "
-                        "attempt(s) — releasing lockout; monitor will re-trip "
-                        "next tick",
-                        attempts,
-                    )
-                    break
-                sep_now, rejog_angle = self._resense_for_rejog()
-                if sep_now is None or sep_now >= self._min_separation_deg:
-                    break
-                logger.error(
-                    "SUN SAFETY: jog truncated (sep=%.1f° < cone=%.1f°) — "
-                    "re-jogging (attempt %d)",
-                    sep_now,
-                    self._min_separation_deg,
-                    attempts + 1,
+            for attempt in range(self._max_jog_attempts):
+                point, sun, solar_encoder, sep = observation
+                travel = self._travel_reader(point[0]) if self._travel_reader else {}
+                angle = compute_jog_angle(
+                    *point,
+                    *solar_encoder,
+                    jog_speed=self._jog_speed,
+                    jog_duration_s=self._jog_duration_s,
+                    min_separation_deg=self._min_separation_deg,
+                    **travel,
                 )
-                if rejog_angle is not None:
-                    jog_angle = rejog_angle
+                trip = SafetyTrip(
+                    datetime.now(timezone.utc),
+                    *sun,
+                    *point,
+                    sep,
+                    self._min_separation_deg,
+                    angle if angle is not None else 0,
+                    self._jog_speed if angle is not None else 0,
+                    self._jog_duration_s,
+                )
+                with self._lock:
+                    self._last_trip = trip
+                    self._trip_dismissed = False
+                if (
+                    self._stop_evt.is_set()
+                    or time.monotonic() - self._last_observation > 2.0
+                ):
+                    self._stop_and_alarm(
+                        "monitor stopped or escape observation expired"
+                    )
+                    return
+                if angle is None:
+                    self._stop_and_alarm("no verified escape within travel limits")
+                    return
+                logger.error(
+                    "SUN SAFETY TRIP scope=%s sep=%.2f angle=%d attempt=%d",
+                    self._jog_telescope_id,
+                    sep,
+                    angle,
+                    attempt + 1,
+                )
+                with self._lock:
+                    self._jog_until_ts = time.monotonic() + self._jog_duration_s + 0.5
+                self._jog_command(self._jog_speed, angle, self._jog_duration_s)
+                if not aborted:
+                    self._abort()
+                    aborted = True
+                # Never replay a stale escape after a potentially slow abort.
+                if self._stop_evt.wait(max(0, self._jog_until_ts - time.monotonic())):
+                    self._stop_and_alarm("monitor stopping during escape")
+                    return
+                with self._lock:
+                    self._jog_until_ts = 0
+                observation = self._observe()
+                if observation is None or observation[-1] >= self._min_separation_deg:
+                    self._verified()
+                    return
+            self._stop_and_alarm("still inside the cone after bounded escape attempts")
+        except Exception as exc:
+            self._stop_and_alarm(f"escape unverified ({exc})")
         finally:
-            with self._lock:
-                self._jog_until_ts = 0.0
-            # 6. Release the lockout so the user can drive the mount.
-            self._emergency_lockout.clear()
-        logger.info("SUN SAFETY jog complete — user has control")
-
-    def _resense_for_rejog(self) -> tuple[Optional[float], Optional[int]]:
-        """Re-read mount pointing + sun position after a jog.
-
-        Returns ``(separation_deg, next_jog_angle)``; ``(None, None)`` when
-        either reading fails — the caller treats that as "cannot verify" and
-        exits the jog loop (the periodic tick re-trips if we're still unsafe).
-        """
-        try:
-            altaz = self._altaz_reader()
-        except Exception:
-            logger.warning("altaz_reader failed during jog verify", exc_info=True)
-            return None, None
-        if altaz is None:
-            return None, None
-        site = _site_from_config_or(self._lat_deg, self._lon_deg)
-        try:
-            sun_az, sun_alt = compute_sun_altaz(
-                lat_deg=site.lat_deg,
-                lon_deg=site.lon_deg,
-            )
-        except Exception:
-            logger.warning("sun ephemeris failed during jog verify", exc_info=True)
-            return None, None
-        mount_az, mount_el = altaz
-        sep = angular_separation(mount_az, mount_el, sun_az, sun_alt)
-        angle = compute_jog_angle(
-            mount_az,
-            mount_el,
-            sun_az,
-            sun_alt,
-            jog_speed=self._jog_speed,
-            jog_duration_s=float(self._jog_duration_s),
-        )
-        return sep, angle
+            if not aborted:
+                self._abort()
 
     def is_jog_in_progress(self, telescope_id: Optional[int] = None) -> bool:
         """True while an emergency jog command is executing on the mount.
@@ -663,7 +862,7 @@ class SunSafetyMonitor:
         unknown jog scope both match conservatively.
         """
         with self._lock:
-            if time.time() >= self._jog_until_ts:
+            if time.monotonic() >= self._jog_until_ts:
                 return False
             return (
                 telescope_id is None
@@ -673,90 +872,78 @@ class SunSafetyMonitor:
 
 
 def make_scope_altaz_reader(method_sync: Callable[..., object]) -> AltazReader:
-    """Build an :data:`AltazReader` that senses the mount's sky (az, el) from
-    the raw motor **encoder** (``scope_get_horiz_coord``) rather than from
-    plate-solved RA/Dec.
-
-    The RA/Dec path reports ``ra==dec==0`` until the first plate-solve
-    alignment — i.e. during *daytime, pre-alignment* operation (landmark
-    calibration, manual jogging), which is exactly the window in which the
-    mount can be swept toward the sun. Reading the encoder keeps the monitor
-    sighted then instead of going blind.
-
-    Encoder (alt, az) is used directly as sky (az, el): exact after rotation
-    calibration and a conservative (wider-than-needed) cone otherwise — the
-    same approximation the pre-flight guards use. Returns ``None`` only when
-    the reading is genuinely missing / malformed / non-finite, so the monitor
-    skips that tick rather than acting on bad data.
-
-    ``method_sync`` is any callable with the ``method_sync(method[, params])``
-    shape (AlpacaClient / Seestar).
-    """
+    """Return fresh (az, el) in encoder coordinates, never sky coordinates."""
 
     def _read() -> Optional[tuple[float, float]]:
         try:
+            start = time.monotonic()
             resp = method_sync("scope_get_horiz_coord")
         except Exception:
             logger.debug("scope_get_horiz_coord failed", exc_info=True)
             return None
-        if not isinstance(resp, dict) or "result" not in resp:
+        if (
+            time.monotonic() - start > 2.0
+            or not isinstance(resp, dict)
+            or resp.get("error") is not None
+            or resp.get("code", 0) != 0
+            or not isinstance(resp.get("result"), (list, tuple))
+        ):
             return None
         result = resp["result"]
         try:
+            if isinstance(result[0], bool) or isinstance(result[1], bool):
+                return None
             enc_alt = float(result[0])
             enc_az = float(result[1])
         except (TypeError, ValueError, IndexError, KeyError):
             return None
-        if not (math.isfinite(enc_alt) and math.isfinite(enc_az)):
+        if not (-90 <= enc_alt <= 90 and math.isfinite(enc_az)):
             return None
         return enc_az % 360.0, enc_alt
 
     return _read
 
 
-_MONITOR: Optional[SunSafetyMonitor] = None
+_MONITORS: dict[int | None, SunSafetyMonitor] = {}
 _MONITOR_LOCK = threading.Lock()
 
 
-def get_sun_monitor() -> Optional[SunSafetyMonitor]:
-    """Return the process-singleton monitor, or None if not set up yet.
-
-    The live_tracker_service wires this up at process startup. Callers
-    that hit this path before startup (or in tests) get None and should
-    treat "no monitor" as "no lockout active".
-    """
+def get_sun_monitor(telescope_id=None):
     with _MONITOR_LOCK:
-        return _MONITOR
+        if telescope_id is not None:
+            return _MONITORS.get(int(telescope_id), _MONITORS.get(None))
+        monitors = list(_MONITORS.values())
+    # The existing global banner should surface an alarm on any scope.
+    return next(
+        (m for m in monitors if m.last_trip() or m.fault),
+        monitors[0] if monitors else None,
+    )
 
 
-def set_sun_monitor(monitor: Optional[SunSafetyMonitor]) -> None:
-    """Install (or clear) the process-singleton monitor."""
-    global _MONITOR
+def set_sun_monitor(monitor, telescope_id=None):
     with _MONITOR_LOCK:
-        _MONITOR = monitor
+        if telescope_id is None:
+            _MONITORS.clear()
+        if monitor is not None:
+            _MONITORS[telescope_id] = monitor
+        else:
+            _MONITORS.pop(telescope_id, None)
 
 
-def sun_safety_is_locked_out() -> bool:
-    """Cheap convenience for the speed_move wrapper.
-
-    Returns False when no monitor is installed (test mode, CLI tools,
-    etc.). Never raises.
-    """
-    m = get_sun_monitor()
-    return bool(m is not None and m.is_locked_out())
+def sun_safety_is_locked_out(telescope_id=None):
+    if telescope_id is None:
+        with _MONITOR_LOCK:
+            return any(m.is_locked_out() for m in _MONITORS.values())
+    m = get_sun_monitor(telescope_id)
+    return m is not None and m.is_locked_out()
 
 
-def sun_safety_jog_in_progress(telescope_id: Optional[int] = None) -> bool:
-    """True while the monitor's emergency jog is executing on the mount.
-
-    Session-exit direct motor-stops consult this before issuing their raw
-    ``scope_speed_move(speed=0)`` so they don't cancel the jog-away. Pass
-    the telescope id the stop targets — the jog only ever drives the
-    monitor's scope, and a stop on a different mount must not be
-    suppressed. Returns False when no monitor is installed. Never raises.
-    """
-    m = get_sun_monitor()
-    return bool(m is not None and m.is_jog_in_progress(telescope_id))
+def sun_safety_jog_in_progress(telescope_id=None):
+    if telescope_id is None:
+        with _MONITOR_LOCK:
+            return any(m.is_jog_in_progress() for m in _MONITORS.values())
+    m = get_sun_monitor(telescope_id)
+    return m is not None and m.is_jog_in_progress(telescope_id)
 
 
 __all__ = [
@@ -772,7 +959,10 @@ __all__ = [
     "compute_sun_altaz",
     "get_sun_monitor",
     "is_sun_safe",
+    "jog_path_points",
     "make_scope_altaz_reader",
+    "path_is_sun_safe",
+    "sample_azel_segment",
     "set_sun_monitor",
     "sun_safety_is_locked_out",
     "sun_safety_jog_in_progress",

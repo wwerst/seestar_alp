@@ -204,7 +204,18 @@ class NighttimeCalibrationSession:
 
         self._lock = threading.Lock()
         self._sightings: list[NighttimeSighting] = []
+        # Bumped under ``_lock`` on every change to ``_sightings``. A refit
+        # stores its result only if the generation it fitted is still the
+        # current one, so a slow refit of an older list cannot overwrite
+        # the solution of a newer one.
+        self._sightings_gen = 0
         self._solution: RotationSolution | None = None
+        # The ``_sightings_gen`` that ``_solution`` was fitted from. Set
+        # together with ``_solution`` under ``_lock``; apply() refuses while
+        # it differs from ``_sightings_gen`` (a refit for the current list
+        # has not landed yet). Every gen bump is followed by a refit from
+        # the same caller, so the two re-converge on every legitimate path.
+        self._solution_gen = 0
         self._pending: PendingCapture | None = None
         self._last_failed: PendingCapture | None = None
         self._errors: list[str] = []
@@ -336,16 +347,21 @@ class NighttimeCalibrationSession:
                 "solving",
             ):
                 raise RuntimeError("a plate-solve is already in flight; wait")
-            self._pending = PendingCapture(
+            pending = PendingCapture(
                 image_path="" if image_path is None else str(image_path),
                 encoder_az_deg=float(encoder_az_deg),
                 encoder_el_deg=float(encoder_el_deg),
                 t_started_unix=time.time(),
                 status="queued",
             )
+            self._pending = pending
             self._phase = "solving"
+        # Hand the worker its own capture so it never picks up a later one
+        # (skip + re-capture before this thread starts would otherwise make
+        # two workers solve the same pending).
         self._solve_thread = threading.Thread(
             target=self._solve_worker,
+            args=(pending,),
             name=f"NighttimePlateSolve({self.telescope_id})",
             daemon=True,
         )
@@ -365,8 +381,10 @@ class NighttimeCalibrationSession:
                     self._last_failed = self._pending
                 self._pending = None
             elif self._pending is not None:
-                # In-flight solve: mark cancelled. The worker will see
-                # _stop_evt is set (or detect _pending=None on exit).
+                # In-flight solve: mark cancelled. When the worker's solve
+                # returns it sees its capture is no longer the current
+                # ``_pending`` (or no longer ``solving``) and drops the
+                # result; see ``_pending_is_current_locked``.
                 self._pending.status = "skipped"
                 self._last_failed = self._pending
                 self._pending = None
@@ -379,6 +397,7 @@ class NighttimeCalibrationSession:
             if not (0 <= idx < len(self._sightings)):
                 raise IndexError(f"sighting idx {idx} out of range")
             del self._sightings[idx]
+            self._sightings_gen += 1
         self._refit_locked()
 
     def apply(self) -> None:
@@ -391,6 +410,14 @@ class NighttimeCalibrationSession:
                 )
             if self._solution is None:
                 raise ValueError("no solution yet; capture more sightings")
+            if self._solution_gen != self._sightings_gen:
+                # A sighting was added or removed and its refit has not
+                # stored a solution yet: the current fit lags the list and
+                # would be stamped with the wrong n_sightings.
+                raise ValueError(
+                    "fit is still updating for the latest sightings; "
+                    "retry apply in a moment"
+                )
             sol = self._solution
             sightings_snapshot = list(self._sightings)
         payload = self._build_payload(sol, sightings_snapshot)
@@ -400,10 +427,29 @@ class NighttimeCalibrationSession:
 
     # ---------- internals ----------
 
-    def _solve_worker(self) -> None:
+    def _pending_is_current_locked(self, pending: PendingCapture) -> bool:
+        """True while ``pending`` is still the live, in-flight capture.
+
+        Must be called with ``self._lock`` held. False once the operator
+        (or the auto-runner's timeout) skipped it, a newer capture replaced
+        it, or the session was stopped: a result that arrives after any of
+        those must be dropped, not appended, and must not touch the newer
+        capture's pending slot or the phase.
+        """
+        return (
+            self._pending is pending
+            and pending.status == "solving"
+            and not self._stop_evt.is_set()
+        )
+
+    def _solve_worker(self, pending: PendingCapture | None = None) -> None:
         with self._lock:
-            pending = self._pending
             if pending is None:
+                # Legacy call shape (no argument): solve the current slot.
+                pending = self._pending
+            if pending is None or self._pending is not pending:
+                return
+            if pending.status != "queued" or self._stop_evt.is_set():
                 return
             pending.status = "solving"
 
@@ -469,14 +515,31 @@ class NighttimeCalibrationSession:
             stars_used=solve_result.stars_used,
         )
         with self._lock:
+            if not self._pending_is_current_locked(pending):
+                # Skipped, superseded or stopped while solving: drop the
+                # late result.
+                return
             self._sightings.append(sighting)
+            self._sightings_gen += 1
             pending.status = "ok"
-            self._pending = None
             self._phase = "fit_pending"
+        # Keep the pending slot occupied (status "ok") until the refit has
+        # stored the solution for the new sighting list. Clearing it first
+        # left a window where status() showed no pending capture and
+        # n_accepted already bumped, but ``fit`` was still the previous
+        # (smaller) fit -- a poller such as the auto-runner's _await_solve,
+        # or an operator pressing Apply, could act on that stale fit.
         self._refit_locked()
+        with self._lock:
+            if self._pending is pending:
+                self._pending = None
 
     def _record_failure(self, pending: PendingCapture, reason: str) -> None:
         with self._lock:
+            if not self._pending_is_current_locked(pending):
+                # Late failure of a skipped/superseded/stopped capture:
+                # leave the current pending slot, last_failed and phase alone.
+                return
             pending.status = "fail"
             pending.error = reason
             self._last_failed = pending
@@ -488,10 +551,14 @@ class NighttimeCalibrationSession:
         # Snapshot under lock, fit outside.
         with self._lock:
             sightings = list(self._sightings)
+            gen = self._sightings_gen
         if len(sightings) < 1:
             with self._lock:
-                self._solution = None
-                self._phase = "idle"
+                if self._sightings_gen == gen:
+                    self._solution = None
+                    self._solution_gen = gen
+                    if self._active:
+                        self._phase = "idle"
             return
         try:
             sol = solve_rotation_from_pairs(
@@ -511,15 +578,25 @@ class NighttimeCalibrationSession:
                 # Drop the previous solution so a subsequent apply() cannot
                 # persist a stale rotation stamped with the (now larger)
                 # n_sightings. apply() refuses when _solution is None.
-                self._solution = None
+                # Skipped when the list changed meanwhile: the newer refit
+                # owns the solution.
+                if self._sightings_gen == gen:
+                    self._solution = None
+                    self._solution_gen = gen
             return
         with self._lock:
+            if self._sightings_gen != gen:
+                # The sightings changed while this fit ran; a newer refit
+                # (started after that change) stores the matching solution.
+                return
             self._solution = sol
-            self._phase = (
-                "ready_to_apply"
-                if len(self._sightings) >= self.min_sightings
-                else "fit_pending"
-            )
+            self._solution_gen = gen
+            if self._active:
+                self._phase = (
+                    "ready_to_apply"
+                    if len(self._sightings) >= self.min_sightings
+                    else "fit_pending"
+                )
 
     def _build_payload(
         self,
@@ -625,11 +702,19 @@ class NighttimeCalibrationManager:
         return session
 
     def stop(self, telescope_id: int) -> NighttimeStatus | None:
-        s = self.get(telescope_id)
-        if s is None:
-            return None
-        s.stop()
-        return s.status()
+        from device._scope_start_lock import get_scope_start_lock
+
+        # Serialize cancellation with delegation. A runner must never
+        # advance to another candidate after its parent has stopped.
+        with get_scope_start_lock(telescope_id):
+            s = self.get(telescope_id)
+            if s is None:
+                return None
+            runner = get_nighttime_auto_manager().get(telescope_id)
+            if runner is not None and runner.session is s:
+                runner.stop()
+            s.stop()
+            return s.status()
 
     def status(self, telescope_id: int) -> NighttimeStatus | None:
         s = self.get(telescope_id)
@@ -1137,8 +1222,8 @@ class NighttimeAutoRunner:
         between ok and fail since the session's ``last_failed`` field
         is sticky across candidates.
         """
-        deadline = time.time() + self.per_target_solve_timeout_s
-        while not self._stop_evt.is_set() and time.time() < deadline:
+        deadline = time.monotonic() + self.per_target_solve_timeout_s
+        while not self._stop_evt.is_set() and time.monotonic() < deadline:
             st = self.session.status()
             if st.pending is None:
                 if len(st.sightings) > n_sightings_before:
@@ -1150,7 +1235,9 @@ class NighttimeAutoRunner:
                         last_failed.get("error") or last_failed.get("status") or "fail"
                     )
                 return "fail", reason
-            time.sleep(self.poll_interval_s)
+            self._stop_evt.wait(
+                min(self.poll_interval_s, max(0.0, deadline - time.monotonic()))
+            )
         if self._stop_evt.is_set():
             return "fail", "cancelled"
         # Timeout: discard the in-flight pending so the next cycle starts clean.
@@ -1205,7 +1292,11 @@ class NighttimeAutoManager:
         return r is not None and r.is_alive()
 
     def start(
-        self, telescope_id: int, runner: NighttimeAutoRunner
+        self,
+        telescope_id: int,
+        runner: NighttimeAutoRunner,
+        *,
+        motion_id: str | None = None,
     ) -> NighttimeAutoRunner:
         tid = int(telescope_id)
         # The auto-runner drives the mount (slews between waypoints), so it
@@ -1220,7 +1311,36 @@ class NighttimeAutoManager:
         )
 
         with get_scope_start_lock(tid):
-            raise_if_scope_busy(tid, "a nighttime auto-run", check_nighttime_auto=False)
+            # Only the active session registered on this scope can delegate.
+            # A stale reference from before GPS/target selection cannot
+            # bypass a replacement session's ownership.
+            owner = get_nighttime_manager().get(tid)
+            parent = getattr(runner, "session", None)
+            if parent is not None and (parent is not owner or not parent.is_active()):
+                raise RuntimeError(
+                    f"telescope {tid} has no matching active nighttime session"
+                )
+            handoff = parent is not None and motion_id is not None
+            raise_if_scope_busy(
+                tid,
+                "a nighttime auto-run",
+                check_nighttime_auto=False,
+                check_nighttime_interactive=parent is None,
+                check_calibrate_motion=not handoff,
+            )
+            if handoff:
+                # The page normally has a manual streaming controller. Stop
+                # only that same session and await a successful motor stop
+                # before allowing the runner's first scope_goto.
+                from device.calibrate_motion import get_calibrate_motion_manager
+
+                motion = get_calibrate_motion_manager().get(tid)
+                if motion is not None and motion.is_alive():
+                    if motion.status().jog_id != motion_id:
+                        raise RuntimeError("calibrate-motion session changed")
+                    motion.stop(timeout=5.0)
+                    if motion.is_alive() or motion.status().phase != "done":
+                        raise RuntimeError("calibrate-motion did not stop cleanly")
             with self._lock:
                 existing = self._runners.get(tid)
                 if existing is not None and existing.is_alive():

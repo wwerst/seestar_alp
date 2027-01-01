@@ -47,6 +47,8 @@ class AzimuthLimits:
     # Provenance.
     measurement_source: str = ""
     measurement_date: str = ""
+    el_usable_down_deg: float = -85
+    el_usable_up_deg: float = 85
 
     @property
     def usable_ccw_cum_deg(self) -> float:
@@ -65,6 +67,12 @@ class AzimuthLimits:
     def contains_cum(self, cum_az: float) -> bool:
         """True if `cum_az` is within the usable (padded) range."""
         return self.usable_ccw_cum_deg <= cum_az <= self.usable_cw_cum_deg
+
+    @classmethod
+    def for_telescope(cls, telescope_id):
+        from device.scope_state import limits_path
+
+        return cls.load(str(limits_path(_LIMITS_JSON, telescope_id)))
 
     def save(self, path: str = _LIMITS_JSON) -> None:
         # Atomic write: hard-stop limits are loaded by MountFrame on
@@ -107,6 +115,23 @@ class CumulativeAzTracker:
     _initialized: bool = field(default=False, init=False, repr=False)
     _prev_wrapped: float = field(default=0.0, init=False, repr=False)
 
+    _path: str | None = field(default=None, repr=False, compare=False)
+
+    @classmethod
+    def for_telescope(cls, telescope_id, current_wrapped_az_deg=None):
+        from device.scope_state import scope_path
+
+        path = str(scope_path(_STATE_JSON, telescope_id))
+        if current_wrapped_az_deg is None:
+            return cls(_path=path)
+        return cls.load_or_fresh(
+            current_wrapped_az_deg=current_wrapped_az_deg, path=path
+        )
+
+    @property
+    def initialized(self):
+        return self._initialized
+
     def update(self, wrapped_az_deg: float) -> float:
         """Integrate the next wrapped reading into cumulative az. Returns
         the updated `cum_az_deg`.
@@ -147,22 +172,27 @@ class CumulativeAzTracker:
             "saved_at_iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
 
-    def save(self, path: str = _STATE_JSON) -> None:
+    def save(self, path: str | None = None) -> None:
         """Write cum-az state to disk so the next session can pick it up.
 
         Atomic write: the next session's `load_or_fresh` reads this on
         startup; a truncated file from SIGKILL/power-loss would silently
         reset cumulative-az and mis-report cable-wrap state.
+
+        ``path=None`` means the module's ``_STATE_JSON``, resolved at call
+        time (not captured as a default argument) so tests can redirect it.
         """
         from device._atomic_json import write_atomic_json
 
+        if path is None:
+            path = self._path or _STATE_JSON
         write_atomic_json(path, self.to_dict(), indent=2)
 
     @classmethod
     def load_or_fresh(
         cls,
         current_wrapped_az_deg: float,
-        path: str = _STATE_JSON,
+        path: str | None = None,
         tol_deg: float = 2.0,
     ) -> "CumulativeAzTracker":
         """Load tracker state from disk, or start fresh on mismatch.
@@ -173,14 +203,18 @@ class CumulativeAzTracker:
         uninitialized tracker is returned (it will anchor to the next
         `update()` reading). On success the tracker's `_prev_wrapped` is
         re-anchored to the current reading, absorbing sub-tolerance drift
-        into `cum_az_deg`.
+        into `cum_az_deg`. ``path=None`` means ``_STATE_JSON`` at call time.
         """
-        tracker = cls()
+        if path is None:
+            path = _STATE_JSON
+        tracker = cls(_path=path)
         if not os.path.isfile(path):
             return tracker
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if data.get("initialized") is False:
+                return tracker
             saved_cum = float(data["cum_az_deg"])
             saved_wrapped = float(data["wrapped_az_deg"])
             # Reject a non-finite persisted state (Python's json accepts

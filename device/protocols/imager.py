@@ -3,8 +3,8 @@ import zipfile
 from datetime import datetime
 from enum import Enum
 from io import BytesIO
-from time import sleep
-from typing import Optional, Tuple, List
+from time import monotonic, sleep
+from typing import Callable, Optional, Tuple, List
 
 import cv2
 import numpy as np
@@ -34,6 +34,10 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
         self.raw_img_size: Tuple[Optional[int], Optional[int]] = [None, None]
         self.latest_image = None
         self.StarProcessors: List[ImageProcessor] = [GraxpertStretch()]
+        # Binary headers echo a single byte of the request ID. Reserve one
+        # distinct slot per outstanding fetch until its reply or disconnect.
+        self._stack_requests: dict[int, Callable[[np.ndarray], bool]] = {}
+        self.on_image_disconnect: Optional[Callable[[], None]] = None
         self.imaging_listener = SeestarImagerProtocol.ImagingListener(self)
         self.add_listener(self.imaging_listener)
 
@@ -52,7 +56,13 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
             pass
 
         def on_disconnect(self):
-            pass
+            with self.protocol.lock:
+                self.protocol._stack_requests.clear()
+                self.protocol.latest_image = None
+                self.protocol.raw_img = None
+                self.protocol.raw_img_size = [None, None]
+                if self.protocol.on_image_disconnect is not None:
+                    self.protocol.on_image_disconnect()
 
     # enable mode - stream, preview, stacking
 
@@ -62,6 +72,28 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
 
     def start_preview(self):
         self.send_message('{"id": 21, "method": "begin_streaming"}' + "\r\n")
+
+    def request_stack(self, on_image: Callable[[np.ndarray], bool]) -> bool:
+        # Keep the conventional ID 23 when there is no overlap. IDs 21/22
+        # are reserved for preview, and ID 2 for heartbeats.
+        with self.lock:
+            source = self._s
+            if source is None:
+                return False
+            for request_id in range(23, 256):
+                if request_id not in self._stack_requests:
+                    self._stack_requests[request_id] = on_image
+                    break
+            else:
+                self.logger.error("All stack image request IDs are in use")
+                return False
+
+        # A timeout leaves delivery uncertain. Keep the slot reserved, so
+        # a late frame can never be associated with a newer request.
+        return self.send_message(
+            f'{{"id": {request_id}, "method": "get_stacked_img"}}\r\n',
+            expected_socket=source,
+        )
 
     def stop_preview(self):
         with self.lock:
@@ -142,8 +174,25 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
 
         self.logger.info("STOPPING image receiving thread")
 
+    # Backoff between failed RTSP connection attempts.  With the scope powered
+    # off, cv2.VideoCapture() fails after the ffmpeg connect timeout and the
+    # loop used to retry immediately, so an always-on install emitted an ffmpeg
+    # error to stderr roughly every 100s, indefinitely.  Reset on first success.
+    _STREAM_RETRY_MIN_S = 1.0
+    _STREAM_RETRY_MAX_S = 60.0
+
+    def _wait_before_retry(self, delay: float) -> None:
+        """Sleep in short slices, so the thread still reacts to a stop request
+        and keeps its watchdog timestamp fresh while backing off."""
+        deadline = monotonic() + delay
+        while monotonic() < deadline and self.is_streaming():
+            threading.current_thread().last_run = datetime.now()
+            sleep(0.25)
+
     def streaming_thread_fn(self):
         self.logger.info("starting image stream receiving thread")
+
+        retry_delay = 0.0
 
         while True:
             # print(f"RECEIVING stream loop {self.exposure_mode=} {self._is_started=} {self.is_streaming()}")
@@ -151,7 +200,18 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
 
             if self.is_streaming():
                 # print("Streaming loop")
-                self._run_streaming_loop()
+                if self._run_streaming_loop():
+                    retry_delay = 0.0
+                else:
+                    retry_delay = (
+                        self._STREAM_RETRY_MIN_S
+                        if retry_delay == 0.0
+                        else min(retry_delay * 2, self._STREAM_RETRY_MAX_S)
+                    )
+                    self.logger.debug(
+                        f"RTSP stream unavailable, retrying in {retry_delay:.0f}s"
+                    )
+                    self._wait_before_retry(retry_delay)
 
             sleep(0.25)  # Wait a second before trying to reconnect...
 
@@ -159,12 +219,16 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
 
     def _run_receive_message(self):
         if self.is_connected():
-            header = self.recv_exact(80)
+            with self.lock:
+                source = self._s
+                if source is None:
+                    return
+            header = self.recv_exact(80, expected_socket=source)
             size, _id, width, height = self.parse_header(header)
             data = None
             if size is not None:
                 # ts = time()
-                data = self.recv_exact(size)
+                data = self.recv_exact(size, expected_socket=source)
                 # te = time()
                 # print(f'imaging receive took {te - ts:2.4f} seconds')
 
@@ -177,11 +241,14 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
                 if _id == 21:  # Preview frame
                     # print("HANDLE preview frame")
                     self.handle_preview_frame(width, height, data)
-                elif _id == 23:
-                    # print("HANDLE stack")
-                    self.handle_stack(width, height, data)
                 else:
-                    return
+                    with self.lock:
+                        if source is not self._s:
+                            return  # an older connection cannot consume a new slot
+                        on_image = self._stack_requests.pop(_id, None)
+                    if on_image is None:
+                        return
+                    self.handle_stack(width, height, data, on_image, source=source)
 
                 self._received_frame += 1
                 if self.raw_img is not None:
@@ -191,7 +258,13 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
             # If we aren't connected, just wait...
             sleep(1)
 
-    def _run_streaming_loop(self):
+    def _run_streaming_loop(self) -> bool:
+        """Run one streaming session.
+
+        Returns True if the RTSP stream was opened (whatever happened next),
+        False if the connection could not be established, so the caller can
+        back off instead of hammering an unreachable scope.
+        """
         try:
             empty_images = 0
             with RtspClient(
@@ -199,6 +272,9 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
                 logger=self.logger,
                 verbose=True,
             ) as client:
+                if not client.isOpened():
+                    return False
+
                 # self.raw_img = np.copy(client.read(raw=True))
                 # self.received_frame += 1
 
@@ -235,6 +311,9 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
                         break
         except Exception as e:
             self.logger.error(f"Exception in stream thread... {e=}")
+            return False
+
+        return True
 
     # def _parse_header(self, header) -> Tuple[int, Optional[int], Optional[int], Optional[int]]:
     #     if header is not None and len(header) > 20:
@@ -260,29 +339,31 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
             # save the raw frames
             pass
 
-    def handle_stack(self, width, height, data):
-        # for stacking, we have to extract zipfile
+    def handle_stack(self, width, height, data, on_image=None, *, source=None):
         try:
-            zip_file = BytesIO(data)
-            with zipfile.ZipFile(zip_file) as zip:
-                contents = {name: zip.read(name) for name in zip.namelist()}
-                self.raw_img = contents["raw_data"]
-                self.raw_img_size = [width, height]
-                self.latest_image = self.convert_star_image(self.raw_img, width, height)
-                if self.latest_image is None:
-                    self.raw_img = None
-                    self.raw_img_size = [None, None]
-
-            # xxx Temp hack: just disconnect for now...
-            # xxx Ideally we listen for an event that stack count has increased, or we track the stack
-            #     count ourselves...
-            # if self.is_gazing and self.exposure_mode == "stack":
-            #    self.disconnect()
-            #    self.reconnect()
-        except Exception as e:
-            self.logger.error(f"Exception handling zip stack: {e}")
+            with zipfile.ZipFile(BytesIO(data)) as archive:
+                raw = archive.read("raw_data")
+            stacked = self.convert_star_image(raw, width, height)
+        except Exception as exc:
+            self.logger.error(f"Exception handling zip stack: {exc}")
+            stacked = None
+        if stacked is None:
             self.raw_img = None
             self.raw_img_size = [None, None]
+            return
+
+        if on_image is not None:
+            try:
+                if on_image(stacked) is False:
+                    return  # stale request, also leave the live view unchanged
+            except Exception as exc:
+                self.logger.error(f"Exception in stack image consumer: {exc}")
+        with self.lock:
+            if source is not None and source is not self._s:
+                return
+            self.raw_img = raw
+            self.raw_img_size = [width, height]
+            self.latest_image = stacked
 
     def convert_star_image(
         self, raw_image: np.array, width: int, height: int

@@ -31,7 +31,7 @@ its motion to the active ``CalibrateMotionSession`` instead of issuing
 Lifecycle: the calibrate page POSTs ``/calibrate_motion/start`` on load and
 ``/calibrate_motion/stop`` on ``pagehide`` / ``visibilitychange(hidden)``.
 ``stop()`` sets the streaming loop's stop event; the loop's ``finally``
-issues ``speed_move(cli, 0, 0)`` so the motor halts even if the join hits
+issues a checked ``stop_motion(cli)`` so the motor halts even if the join hits
 the 5 s timeout. Same try/finally pattern as PR #11's velocity-controller
 hardening.
 """
@@ -45,17 +45,19 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from astropy.coordinates import EarthLocation
 
 from device.config import Config
+from device.mount_client import get_mount_client
 from device.plant_limits import AzimuthLimits, CumulativeAzTracker
 from device.reference_provider import ReferenceSample
 from device.streaming_controller import (
     TickInfo,
     track,
 )
-from device.velocity_controller import PositionLogger
+from device.velocity_controller import PositionLogger, measure_altaz_timed
 from scripts.trajectory.observer import build_site
 
 
@@ -67,6 +69,10 @@ logger = logging.getLogger(__name__)
 # mount has actually moved through the increment.
 DEFAULT_SETTLED_THRESHOLD_DEG = 0.0025
 DEFAULT_SETTLED_TICKS = 5
+
+# The browser renews every 250 ms while a key is held. A lost release or
+# tab disconnect must not leave the eight-hour streaming session jogging.
+JOG_LEASE_S = 1.0
 
 # The session is meant to live as long as the calibrate page is open —
 # operators may leave it up for hours during a long observation prep. The
@@ -91,9 +97,9 @@ class StaticReferenceProvider:
         az(t) = target_az_at_t0 + jog_az_degs * (t - t0)
         el(t) = target_el_at_t0 + jog_el_degs * (t - t0)
 
-    Mutators (``set_jog``, ``nudge_target``, ``set_target``) snap the curve
-    to ``time.time()`` so a control-loop sampling at any later ``t`` sees a
-    continuous trajectory — no jumps when jog rates change mid-run.
+    Integrate elapsed time and enforce the renewable jog deadline on a
+    monotonic clock. A sample's wall timestamp supplies only the bounded
+    prediction horizon. Expiry permanently retires the motion session.
 
     The provider expresses positions in whatever frame the streaming
     controller's anchor offset bridges. ``track()`` reads the encoder once
@@ -116,53 +122,101 @@ class StaticReferenceProvider:
         self._target_el_at_t0 = float(initial_el_deg)
         self._jog_az_degs = 0.0
         self._jog_el_degs = 0.0
-        # ``_t0`` is set lazily on the first ``sample`` call so the first
-        # tick after ``start()`` does not see a large dt from session-init
-        # time. ``time.time()`` here would also work but the lazy form is
-        # robust to test code that constructs a provider and only samples
-        # later.
-        self._t0: float | None = None
+        self._t0 = time.monotonic()
+        self._jog_id = uuid4().hex
+        self._jog_seq = 0
+        self._jog_deadline: float | None = None
+        self._jog_start = (self._target_az_at_t0, self._target_el_at_t0)
+        self._expired = False
+        # The socket writer reads this single immutable value without
+        # taking the provider lock. Only sample() authorizes a command.
+        self._dispatch_until = 0.0
         self._lock = threading.Lock()
 
-    # ---------- mutators (called from HTTP handlers) ----------
+    def _expire_locked(self, now: float) -> None:
+        if self._jog_deadline is not None and now >= self._jog_deadline:
+            # Never bake a missed key-up into a destination. Discard the
+            # entire jog, including displacement baked in by past renewals.
+            self._target_az_at_t0, self._target_el_at_t0 = self._jog_start
+            self._jog_az_degs = self._jog_el_degs = 0.0
+            self._jog_deadline = None
+            self._expired = True
 
-    def set_jog(self, az_degs: float, el_degs: float) -> None:
-        """Set a constant velocity applied to the target each tick.
+    def sample_current(self) -> bool:
+        """Check the sampled command again after a blocked preflight or reconnect."""
+        return time.monotonic() < self._dispatch_until
 
-        Snaps the curve so the target value at the moment of the call is
-        preserved — only the slope changes. ``az_degs=0, el_degs=0`` is
-        equivalent to ``freeze_jog()``.
+    def lease_expired(self) -> bool:
+        with self._lock:
+            self._expire_locked(time.monotonic())
+            return self._expired
+
+    def jog_cursor(self) -> tuple[str, int]:
+        with self._lock:
+            return self._jog_id, self._jog_seq
+
+    def set_jog(
+        self, az_degs: float, el_degs: float, *, cursor: tuple[str, int] | None = None
+    ) -> bool:
+        """Start, renew or freeze a jog. Reject stale browser commands.
+
+        Sequence comparison and mutation share a lock. An unsequenced local
+        command or emergency freeze fences off all in-flight requests.
         """
         with self._lock:
-            self._snap_locked()
+            now = time.monotonic()
+            self._expire_locked(now)
+            if self._expired:
+                return False
+            if cursor is not None:
+                jog_id, seq = cursor
+                if jog_id != self._jog_id or seq <= self._jog_seq:
+                    return False
+                self._jog_seq = seq
+            else:
+                self._jog_id, self._jog_seq = uuid4().hex, 0
+            if (az_degs, el_degs) != (self._jog_az_degs, self._jog_el_degs):
+                self._dispatch_until = 0.0
+            self._snap_locked(now)
+            if self._jog_deadline is None:
+                self._jog_start = (self._target_az_at_t0, self._target_el_at_t0)
             self._jog_az_degs = float(az_degs)
             self._jog_el_degs = float(el_degs)
+            self._jog_deadline = now + JOG_LEASE_S if az_degs or el_degs else None
+            return True
 
-    def freeze_jog(self) -> None:
-        self.set_jog(0.0, 0.0)
+    def freeze_jog(self, *, cursor: tuple[str, int] | None = None) -> bool:
+        return self.set_jog(0.0, 0.0, cursor=cursor)
 
     def nudge_target(self, d_az_deg: float, d_el_deg: float) -> None:
         """Add a fixed delta to the current target. Preserves jog rate."""
         with self._lock:
-            self._snap_locked()
+            self._dispatch_until = 0.0
+            self._snap_locked(time.monotonic())
             self._target_az_at_t0 += float(d_az_deg)
             self._target_el_at_t0 += float(d_el_deg)
 
     def set_target(self, az_deg: float, el_deg: float) -> None:
         """Replace the target outright. Resets jog to zero."""
         with self._lock:
+            self._dispatch_until = 0.0
+            self._expire_locked(time.monotonic())
+            if self._jog_deadline is not None:
+                self._jog_id, self._jog_seq = uuid4().hex, 0
+                self._jog_deadline = None
             self._target_az_at_t0 = float(az_deg)
             self._target_el_at_t0 = float(el_deg)
             self._jog_az_degs = 0.0
             self._jog_el_degs = 0.0
-            self._t0 = time.time()
+            self._t0 = time.monotonic()
 
     def get_target(self) -> tuple[float, float]:
         """Return the *current* target position (after applying jog up to
         now). Useful to surface the moving target in /state polls."""
         with self._lock:
-            t0 = self._t0 if self._t0 is not None else time.time()
-            dt = time.time() - t0
+            now = time.monotonic()
+            self._expire_locked(now)
+            dt = now - self._t0
             return (
                 self._target_az_at_t0 + self._jog_az_degs * dt,
                 self._target_el_at_t0 + self._jog_el_degs * dt,
@@ -170,15 +224,22 @@ class StaticReferenceProvider:
 
     def get_jog(self) -> tuple[float, float]:
         with self._lock:
+            self._expire_locked(time.monotonic())
             return (self._jog_az_degs, self._jog_el_degs)
 
     # ---------- ReferenceProvider protocol ----------
 
     def sample(self, t_unix: float) -> ReferenceSample:
         with self._lock:
-            if self._t0 is None:
-                self._t0 = float(t_unix)
-            dt = float(t_unix) - self._t0
+            now = time.monotonic()
+            self._expire_locked(now)
+            dt = now - self._t0
+            if self._jog_deadline is not None:
+                lookahead = max(0.0, float(t_unix) - time.time())
+                dt += min(lookahead, self._jog_deadline - now)
+            self._dispatch_until = (
+                0.0 if self._expired else self._jog_deadline or float("inf")
+            )
             return ReferenceSample(
                 t_unix=float(t_unix),
                 az_cum_deg=self._target_az_at_t0 + self._jog_az_degs * dt,
@@ -199,15 +260,12 @@ class StaticReferenceProvider:
 
     # ---------- internal ----------
 
-    def _snap_locked(self) -> None:
+    def _snap_locked(self, now: float) -> None:
         """Bake the current jog into the anchor and reset the time origin.
 
         Must be called with ``self._lock`` held.
         """
-        if self._t0 is None:
-            self._t0 = time.time()
-            return
-        now = time.time()
+        self._expire_locked(now)
         dt = now - self._t0
         if dt != 0.0:
             self._target_az_at_t0 += self._jog_az_degs * dt
@@ -238,6 +296,10 @@ class MotionStatus:
     is_settled: bool
     tick: int
     errors: list[str] = field(default_factory=list)
+    anchor_az_deg: float | None = None
+    anchor_el_deg: float | None = None
+    jog_id: str = ""
+    jog_seq: int = 0
 
 
 # ---------- CalibrateMotionSession ------------------------------------
@@ -278,7 +340,10 @@ class CalibrateMotionSession:
             int(alpaca_port) if alpaca_port is not None else int(Config.port)
         )
         self._log_dir = Path(log_dir) if log_dir else _LOG_DIR
-        self._az_limits = az_limits
+        self._az_limits = az_limits or AzimuthLimits.for_telescope(self.telescope_id)
+        from device.live_tracker import load_session_mount_frame
+
+        self.provider.mount_frame = load_session_mount_frame(self.telescope_id)
         self._max_duration_s = float(max_duration_s)
         self._settled_threshold_deg = float(settled_threshold_deg)
         self._settled_ticks = int(settled_ticks)
@@ -330,11 +395,13 @@ class CalibrateMotionSession:
     def nudge_target(self, d_az_deg: float, d_el_deg: float) -> None:
         self.provider.nudge_target(d_az_deg, d_el_deg)
 
-    def set_jog(self, az_degs: float, el_degs: float) -> None:
-        self.provider.set_jog(az_degs, el_degs)
+    def set_jog(
+        self, az_degs: float, el_degs: float, *, cursor: tuple[str, int] | None = None
+    ) -> bool:
+        return self.provider.set_jog(az_degs, el_degs, cursor=cursor)
 
-    def freeze_jog(self) -> None:
-        self.provider.freeze_jog()
+    def freeze_jog(self, *, cursor: tuple[str, int] | None = None) -> bool:
+        return self.provider.freeze_jog(cursor=cursor)
 
     def get_target(self) -> tuple[float, float]:
         return self.provider.get_target()
@@ -374,6 +441,7 @@ class CalibrateMotionSession:
             errors = list(self._errors)
             jog = self.provider.get_jog()
         target = self.provider.get_target()
+        jog_id, jog_seq = self.provider.jog_cursor()
         if tick is None:
             return MotionStatus(
                 active=self.is_alive(),
@@ -391,6 +459,8 @@ class CalibrateMotionSession:
                 is_settled=False,
                 tick=0,
                 errors=errors,
+                jog_id=jog_id,
+                jog_seq=jog_seq,
             )
         return MotionStatus(
             active=self.is_alive(),
@@ -408,6 +478,10 @@ class CalibrateMotionSession:
             is_settled=self.is_settled(),
             tick=tick.tick,
             errors=errors,
+            anchor_az_deg=tick.anchor_az_deg,
+            anchor_el_deg=tick.anchor_el_deg,
+            jog_id=jog_id,
+            jog_seq=jog_seq,
         )
 
     @property
@@ -423,9 +497,15 @@ class CalibrateMotionSession:
             self._phase = "track"
 
     def _connect_mount(self) -> Any:
-        from device.alpaca_client import AlpacaClient
-
-        return AlpacaClient(self._alpaca_host, self._alpaca_port, self.telescope_id)
+        # In-process when this telescope is registered+connected here (skips
+        # the per-tick localhost HTTP round-trip in the move-to-ff tick
+        # loops); HTTP fallback otherwise. Behaviour-identical — see
+        # device.mount_client.
+        return get_mount_client(
+            self.telescope_id,
+            host=self._alpaca_host,
+            port=self._alpaca_port,
+        )
 
     def _run(self) -> None:
         cli = self._connect_mount()
@@ -458,87 +538,82 @@ class CalibrateMotionSession:
                 self._errors.append(f"PositionLogger start failed: {exc}")
             self._position_logger = None
 
-        # Outer try/finally guarantees a direct ``cli.method_sync`` motor
-        # stop on session exit. ``streaming_controller.track`` already
-        # issues ``speed_move(cli, 0, 0, ...)`` from its own ``finally``,
-        # but ``speed_move`` is the lockout-aware wrapper that refuses
-        # commands while ``SunSafetyMonitor`` holds the emergency lockout.
-        # If lockout is active when we exit, that cleanup is silently
-        # swallowed and the previous tick's command keeps running until
-        # its firmware ``dur_sec`` TTL expires (bounded uncommanded motion
-        # of up to ``v_max × TICK_CMD_DUR_S``). Calling ``method_sync``
-        # directly bypasses the wrapper, mirroring the
-        # ``_motor_stop_on_exit`` pattern in ``velocity_controller``.
+        # track() owns every motor write, including the checked final stop.
         try:
+            tracker: CumulativeAzTracker | None
+            # Restore the persisted cable-wrap (cumulative az) state; the
+            # loader needs the current wrapped encoder az to validate it.
+            # Keep the fresh-tracker fallback on failure, but log it:
+            # track() saves the fresh state over the file on exit.
             try:
-                tracker: CumulativeAzTracker | None
-                try:
-                    tracker = CumulativeAzTracker.load_or_fresh()
-                except Exception:
-                    tracker = CumulativeAzTracker()
+                _el_now, az_now_wrapped, _ = measure_altaz_timed(cli, loc)
+                tracker = CumulativeAzTracker.for_telescope(
+                    self.telescope_id, az_now_wrapped
+                )
+            except Exception as exc:
+                logger.warning(
+                    "could not load persisted cable-wrap state (%s); "
+                    "starting a fresh cumulative-az tracker, which will be "
+                    "saved over the state file when the session ends",
+                    exc,
+                )
+                tracker = CumulativeAzTracker.for_telescope(self.telescope_id)
 
+            with self._lock:
+                self._phase = "track"
+            try:
+                if not self.dry_run:
+                    _ACTIVE_MOTION[self.telescope_id] = self
+                result = track(
+                    cli,
+                    self.provider,
+                    az_limits=self._az_limits,
+                    az_tracker=tracker,
+                    position_logger=self._position_logger,
+                    stop_signal=self._stop_evt,
+                    dry_run=self.dry_run,
+                    max_duration_s=self._max_duration_s,
+                    tick_callback=self._on_tick,
+                    lease_expired=self.provider.lease_expired,
+                    sample_current=self.provider.sample_current,
+                )
+            except Exception as exc:
                 with self._lock:
-                    self._phase = "track"
-                try:
-                    result = track(
-                        cli,
-                        self.provider,
-                        az_limits=self._az_limits,
-                        az_tracker=tracker,
-                        position_logger=self._position_logger,
-                        stop_signal=self._stop_evt,
-                        dry_run=self.dry_run,
-                        max_duration_s=self._max_duration_s,
-                        tick_callback=self._on_tick,
-                    )
-                except Exception as exc:
-                    with self._lock:
-                        self._exit_reason = "session_error"
-                        self._errors.append(f"track() raised: {exc}")
-                        self._phase = "error"
-                else:
-                    with self._lock:
-                        self._exit_reason = result.exit_reason
-                        if result.errors:
-                            self._errors.extend(result.errors)
-                        self._phase = (
-                            "done"
-                            if result.exit_reason in ("end_of_track", "stop_signal")
-                            else "error"
-                        )
-            finally:
-                if self._position_logger is not None:
-                    try:
-                        self._position_logger.mark_event(
-                            "calibrate_motion_end",
-                            exit_reason=self._exit_reason,
-                        )
-                        self._position_logger.stop()
-                    except Exception:
-                        pass
+                    self._exit_reason = "session_error"
+                    self._errors.append(f"track() raised: {exc}")
+                    self._phase = "error"
+            else:
+                with self._lock:
+                    self._exit_reason = result.exit_reason
+                    if result.errors:
+                        self._errors.extend(result.errors)
+                    self._phase = "done" if result.ok else "error"
         finally:
-            # Skip the raw stop while the sun-safety emergency jog is
-            # executing: it would cancel the jog-away and strand the mount
-            # inside the cone. The jog's firmware dur_sec bounds the motion,
-            # so skipping cannot leave the motor running.
             if not self.dry_run:
-                from device.sun_safety import sun_safety_jog_in_progress
-
-                if sun_safety_jog_in_progress(self.telescope_id):
-                    logger.warning(
-                        "session-exit motor stop skipped: sun-safety jog in progress"
+                _ACTIVE_MOTION.pop(self.telescope_id, None)
+            if self._position_logger is not None:
+                try:
+                    self._position_logger.mark_event(
+                        "calibrate_motion_end",
+                        exit_reason=self._exit_reason,
                     )
-                else:
-                    try:
-                        cli.method_sync(
-                            "scope_speed_move",
-                            {"speed": 0, "angle": 0, "dur_sec": 1},
-                        )
-                    except Exception:
-                        with self._lock:
-                            self._errors.append(
-                                "outer motor-stop on session exit failed"
-                            )
+                    self._position_logger.stop()
+                except Exception:
+                    pass
+
+
+# Only the per-scope streaming thread publishes and retires this entry.
+# The socket writer must never construct a manager or wait on the manager,
+# session or provider locks while holding its own write lock.
+_ACTIVE_MOTION: dict[int, CalibrateMotionSession] = {}
+
+
+def calibration_jog_permitted(telescope_id: int) -> bool:
+    """Fence delayed nonzero writes at dispatch, including after reconnect."""
+    session = _ACTIVE_MOTION.get(telescope_id)
+    return session is None or (
+        not session._stop_evt.is_set() and session.provider.sample_current()
+    )
 
 
 # ---------- CalibrateMotionManager ------------------------------------

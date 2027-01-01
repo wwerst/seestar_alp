@@ -171,3 +171,22 @@ def test_recv_exact_when_not_connected(monkeypatch):
     proto._s = None
 
     assert proto.recv_exact(8) is None
+
+
+def test_correlated_images_do_not_cross_socket_replacement(monkeypatch):
+    proto, _ = make_protocol(monkeypatch)
+    first = DummySocket(send_error=OSError(errno.EPIPE, "pipe"))
+    second = DummySocket(recv_value=b"new")
+    proto._s = first
+    monkeypatch.setattr(proto, "disconnect", lambda: None)
+
+    def reconnect():
+        proto._s = second
+        return True
+
+    monkeypatch.setattr(proto, "reconnect", reconnect)
+    assert not proto.send_message("old", expected_socket=first)
+    assert not proto.send_message("late", expected_socket=first)
+    assert second.sent == []
+    assert proto.recv_exact(3, expected_socket=first) is None
+    assert proto.recv_exact(3, expected_socket=second) == b"new"

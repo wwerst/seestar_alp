@@ -27,7 +27,8 @@ class AddOneProcessor:
 
 def make_protocol(monkeypatch):
     proto = SeestarImagerProtocol(DummyLogger(), "scope", 1, "127.0.0.1", 1234)
-    monkeypatch.setattr(proto, "send_message", lambda _msg: True)
+    proto._s = object()
+    monkeypatch.setattr(proto, "send_message", lambda _msg, **kw: True)
     return proto
 
 
@@ -91,7 +92,7 @@ def test_run_receive_message_routes_preview_and_stack(monkeypatch):
     monkeypatch.setattr(proto, "is_connected", lambda: True)
 
     packets = [b"h" * 80, b"p" * 1200]
-    monkeypatch.setattr(proto, "recv_exact", lambda _n: packets.pop(0))
+    monkeypatch.setattr(proto, "recv_exact", lambda _n, **kw: packets.pop(0))
     monkeypatch.setattr(proto, "parse_header", lambda _h: (1200, 21, 100, 200))
 
     preview_calls = []
@@ -107,12 +108,15 @@ def test_run_receive_message_routes_preview_and_stack(monkeypatch):
     assert proto.received_frame() == 1
 
     packets2 = [b"h" * 80, b"s" * 1200]
-    monkeypatch.setattr(proto, "recv_exact", lambda _n: packets2.pop(0))
+    monkeypatch.setattr(proto, "recv_exact", lambda _n, **kw: packets2.pop(0))
     monkeypatch.setattr(proto, "parse_header", lambda _h: (1200, 23, 111, 222))
 
     stack_calls = []
+    proto.request_stack(lambda image: True)
     monkeypatch.setattr(
-        proto, "handle_stack", lambda w, h, d: stack_calls.append((w, h, len(d)))
+        proto,
+        "handle_stack",
+        lambda w, h, d, callback, **kw: stack_calls.append((w, h, len(d))),
     )
 
     proto._run_receive_message()
@@ -121,17 +125,54 @@ def test_run_receive_message_routes_preview_and_stack(monkeypatch):
     assert proto.received_frame() == 2
 
 
+def test_stack_replies_use_binary_header_request_id(monkeypatch):
+    proto = make_protocol(monkeypatch)
+    monkeypatch.setattr(proto, "is_connected", lambda: True)
+    monkeypatch.setattr(proto, "convert_star_image", lambda raw, _w, _h: raw)
+    seen = []
+
+    def old_stack(image):
+        seen.append(("old", image[0]))
+        return False
+
+    proto.request_stack(old_stack)
+    proto.request_stack(lambda image: seen.append(("new", image[0])))
+    for request_id, value in [(24, 80), (23, 50), (23, 10)]:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("raw_data", bytes([value]) * 1200)
+        data = buf.getvalue()
+        packets = [b"h" * 80, data]
+        monkeypatch.setattr(proto, "recv_exact", lambda _n, **kw: packets.pop(0))
+        monkeypatch.setattr(
+            proto, "parse_header", lambda _h: (len(data), request_id, 30, 40)
+        )
+        proto._run_receive_message()
+
+    assert seen == [("new", 80), ("old", 50)]
+    assert proto.latest_image == bytes([80]) * 1200
+
+
+def test_stack_id_pool_never_reuses_outstanding_request(monkeypatch):
+    proto = make_protocol(monkeypatch)
+    for _ in range(23, 256):
+        assert proto.request_stack(lambda image: True)
+    assert not proto.request_stack(lambda image: True)
+    proto.imaging_listener.on_disconnect()
+    assert proto.request_stack(lambda image: True)
+
+
 def test_run_receive_message_ignores_small_or_unknown_payloads(monkeypatch):
     proto = make_protocol(monkeypatch)
     monkeypatch.setattr(proto, "is_connected", lambda: True)
 
-    monkeypatch.setattr(proto, "recv_exact", lambda _n: b"x" * 80)
+    monkeypatch.setattr(proto, "recv_exact", lambda _n, **kw: b"x" * 80)
     monkeypatch.setattr(proto, "parse_header", lambda _h: (100, 21, 10, 10))
     proto._run_receive_message()
     assert proto.received_frame() == 0
 
     packets = [b"h" * 80, b"u" * 1200]
-    monkeypatch.setattr(proto, "recv_exact", lambda _n: packets.pop(0))
+    monkeypatch.setattr(proto, "recv_exact", lambda _n, **kw: packets.pop(0))
     monkeypatch.setattr(proto, "parse_header", lambda _h: (1200, 99, 10, 10))
     proto._run_receive_message()
     assert proto.received_frame() == 0
@@ -189,6 +230,41 @@ def test_handle_stack_happy_path_and_failure(monkeypatch):
     proto.handle_stack(32, 42, b"not-a-zip")
     assert proto.raw_img is None
     assert proto.raw_img_size == [None, None]
+
+
+def test_only_decoded_stack_replies_reach_on_stack_image(monkeypatch):
+    proto = make_protocol(monkeypatch)
+    seen = []
+    monkeypatch.setattr(proto, "convert_star_image", lambda raw, _w, _h: raw)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("raw_data", b"\x01\x02")
+
+    proto.handle_preview_frame(10, 20, b"preview")
+    proto.handle_stack(30, 40, buf.getvalue(), seen.append)
+    monkeypatch.setattr(proto, "convert_star_image", lambda _raw, _w, _h: None)
+    proto.handle_stack(30, 40, buf.getvalue(), seen.append)
+    proto.handle_stack(30, 40, b"not-a-zip", seen.append)
+
+    assert seen == [b"\x01\x02"]
+
+
+def test_failing_on_stack_image_consumer_is_not_a_decode_failure(monkeypatch):
+    proto = make_protocol(monkeypatch)
+    monkeypatch.setattr(proto, "convert_star_image", lambda raw, _w, _h: raw)
+
+    def broken_consumer(_image):
+        raise RuntimeError("consumer bug")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("raw_data", b"\x01\x02")
+
+    proto.handle_stack(30, 40, buf.getvalue(), broken_consumer)
+
+    assert proto.raw_img == b"\x01\x02"
+    assert proto.raw_img_size == [30, 40]
+    assert proto.latest_image == b"\x01\x02"
 
 
 def test_convert_star_image_rgb_and_bayer_and_invalid(monkeypatch):

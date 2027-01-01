@@ -3,6 +3,7 @@ import json
 import time
 import base64
 from pathlib import Path
+from dataclasses import dataclass
 from datetime import datetime
 import threading
 import os
@@ -11,6 +12,7 @@ import uuid
 from time import sleep
 import collections
 import copy
+import itertools
 from typing import Optional, Any, TypedDict, NotRequired
 
 import pydash
@@ -26,7 +28,11 @@ from pyhocon import ConfigFactory
 
 from device.abstract_device import MessageParams, StartStackParams, Schedule
 from device.config import Config
+from device import horizon
+from device import rpc_crypto
 from device.version import Version  # type: ignore
+from device.motor_reply import motion_reply_ok
+from device.scheduler import Exposure
 from device.seestar_util import Util
 from device.event_callbacks import *
 
@@ -34,6 +40,15 @@ from collections import OrderedDict
 
 from astropy.coordinates import EarthLocation, AltAz
 import astropy.units as u
+
+
+@dataclass
+class _GotoCommand:
+    """One generation. The first terminal event belongs to this caller."""
+
+    event: str
+    terminal: str | None = None
+    cancelled: bool = False
 
 
 class ThreePPA(TypedDict):
@@ -96,7 +111,6 @@ class Seestar:
         self.port: int = port
         self.device_name: str = device_name
         self.device_num: int = device_num
-        self.cmdid: int = 10000
         self.site_latitude: float = Config.init_lat
         self.site_longitude: float = Config.init_long
         self.site_elevation: float = 0
@@ -110,7 +124,7 @@ class Seestar:
         self.get_msg_thread: Optional[threading.Thread] = None
         self.heartbeat_msg_thread: Optional[threading.Thread] = None
         self.is_debug: bool = is_debug
-        self.response_dict: OrderedDict[int, dict] = FixedSizeOrderedDict(max=100)
+        self.response_dict: OrderedDict[int, dict] = FixedSizeOrderedDict(maxsize=100)
         # RPC round-trip-time metering: wall-clock latency (seconds) of each
         # synchronous command, from send to the response landing in
         # response_dict. Lock-free — the sync caller appends one float; the
@@ -122,6 +136,30 @@ class Seestar:
         self.is_connected: bool = False
         # PEM key bytes (lazy loaded)
         self._interop_pem: Optional[bytes] = None
+        # Socket bytes read during the inline auth handshake, preserved for
+        # the receive_message_thread to process once it starts.
+        self._auth_leftover: str = ""
+        # Firmware 10.03+ whole-message encryption. All three are per-connection:
+        # the session keys; (command id, challenge) of the last verify_client;
+        # and whether other commands must wait for its reply.
+        self._rpc_session: Optional[rpc_crypto.RpcSession] = None
+        self._verify_request: Optional[tuple[Any, str]] = None
+        self._verify_gate: bool = False
+        # Firmware 7.18+ auth is opt-in (interop_pem configured) and self-healing:
+        # the socket stays up even while unauthenticated (the event stream flows
+        # fine without auth), and the heartbeat loop retries auth until it lands.
+        self.is_authenticated: bool = False
+        self._last_auth_attempt: float = 0.0
+        # Tracks whether THIS connection has ever gotten a sync reply, and how
+        # many consecutive sync timeouts have piled up since.  Old pre-auth
+        # firmware answers something quickly; firmware that requires auth but
+        # isn't authenticated silently ignores every command while still
+        # streaming async events, so a connection that has never once gotten a
+        # reply back is a strong signal of that -- not just a busy scope (see
+        # issue #759: interop_pem missing or wrong looks exactly like this).
+        self._connection_had_sync_reply: bool = False
+        self._consecutive_sync_timeouts: int = 0
+        self._auth_gap_logged: bool = False
         self.is_slewing: bool = False
         self.target_dec: float = 0
         self.target_ra: float = 0
@@ -146,20 +184,53 @@ class Seestar:
         }
         self.lock = threading.RLock()
         self._plate_solve_sync_lock = threading.Lock()
-        # Serializes cmdid allocation + socket send so two concurrent callers
-        # can't hand out the same id or interleave bytes on the wire. In the
-        # common case it is held only across the send, never across the
-        # caller's response wait. Reentrant because send_message() recovers
-        # from a socket error by calling reconnect() while still holding this
-        # lock, and reconnect()'s auth handshake issues its own
-        # send_message_param_sync calls (get_verify_str / verify_client) on
-        # this same thread — a plain Lock would self-deadlock there. On that
-        # reconnect-inside-send path the lock IS held across the handshake's
-        # synchronous response waits, so every other sender is serialized
-        # behind the reconnect for its full duration (accepted cost; the
-        # locking is deliberately not restructured here).
-        self._send_lock = threading.RLock()
+        # Serialize admission and state transitions, never socket I/O or
+        # waits. Lock order: _admission_lock before event_state_lock.
+        self._scheduler_cancelled = threading.Event()
+        self._exposure: Exposure | None = None
+        self._goto: _GotoCommand | None = None
+        self._goto_waiter = threading.local()
+        self._goto_stops = 0
+        from device.motion_authority import MotionAuthority
+
+        self._motion = MotionAuthority(self.device_num)
+        self._admission_lock = threading.RLock()
+        # The Alpaca server is threaded, so concurrent requests reach the send
+        # path at once.
+        #
+        # Command ids: replies are matched by id in response_dict, so every
+        # auto-allocated id (from _cmdids) must be unique. A caller may pin its
+        # own id instead (the heartbeat's 420, an explicit 0); a pinned id that
+        # falls inside the auto range is reserved so the counter skips it.
+        # _cmdid_lock makes that skip-or-reserve step atomic.
+        self._cmdids = itertools.count(self._FIRST_AUTO_CMDID)
+        self._reserved_cmdids: set[int] = set()
+        self._cmdid_lock = threading.Lock()
+        # _socket_write_lock keeps each message's bytes contiguous on the
+        # single scope socket, and guards every close and swap of self.s, so
+        # the socket is never closed or replaced mid-sendall. It is held only
+        # for that instant -- never across reconnect/re-auth, which waits on
+        # the scope.
+        self._socket_write_lock = threading.Lock()
+        # Single-flight reconnect. _reconnect_leader is the thread running a
+        # reconnect (disconnect, connect, firmware handshake), or None. While it
+        # is set, ordinary senders wait on _conn_cond (bounded), so no command
+        # reaches the scope before the handshake is done. The leader itself and
+        # the receive thread (which must keep draining the socket so the
+        # handshake reply can arrive) never wait. Neither _socket_write_lock nor
+        # _conn_cond is held while taking the other, or across a reconnect.
+        self._conn_cond = threading.Condition()
+        self._reconnect_leader: Optional[threading.Thread] = None
         self.is_cur_scheduler_item_working: bool = False
+
+        # Guards insertion/removal of top-level event_state keys. IncomingMsgThread
+        # inserts a new key for every previously-unseen firmware "Event" name, which
+        # can race with get_event_state() iterating the same dict on the ALP request
+        # thread (RuntimeError: dictionary changed size during iteration) -- a real,
+        # reproducible crash during an active goto's event burst, not just a rare
+        # theoretical race. Value-only mutations of already-existing keys don't need
+        # this (dict size doesn't change), so most call sites are left as-is.
+        self.event_state_lock = threading.Lock()
 
         self.event_state: dict[str, Any] = {}
         self.update_scheduler_state_obj({}, result=0)
@@ -170,11 +241,14 @@ class Seestar:
 
         self.connect_count: int = 0
         self.view_state: dict = {}
+        #: Lets readers tell a fresh view from one an earlier request left.
+        self.view_state_ts: Optional[float] = None
 
         # self.event_queue = queue.Queue()
         self.event_queue = collections.deque(maxlen=20)
         self.eventbus = signal(f"{self.device_name}.eventbus")
         self.is_EQ_mode: bool = False  # updated from device state on startup
+        self.is_EQ_mode_confirmed: bool = False  # True once read from the device
         # self.trace = MessageTrace(self.device_num, self.port)
 
     def _load_interop_pem(self) -> None:
@@ -227,47 +301,186 @@ class Seestar:
         )
         return base64.b64encode(signature).decode("utf-8")
 
+    def _auth_rpc_sync(self, method: str, params=None, timeout: float = 8.0):
+        """Send one RPC and read its reply directly off the socket.
+
+        authenticate() runs inline from reconnect(), which is called *before*
+        start_watch_thread() starts the receive_message_thread.  During the
+        handshake nothing is draining the socket, so send_message_param_sync()
+        (which waits on response_dict, populated only by the receive thread)
+        can never see the reply and always times out.  We therefore read the
+        socket ourselves here.  Any other lines seen while waiting (unsolicited
+        events, etc.) are preserved in self._auth_leftover, in order, so the
+        receive thread can process them once it starts.
+        """
+        msg: dict[str, Any] = {"id": None, "method": method}
+        if params is not None:
+            msg["params"] = params
+        cur_cmdid, sent = self._send_json(msg)
+        if not sent:
+            return None
+
+        # When the receive thread is already draining the socket (mid-session
+        # re-auth from the heartbeat loop or send_message error recovery),
+        # reading the socket here too would race it: each byte goes to exactly
+        # one reader, so events could be stranded in _auth_leftover (which the
+        # receive thread only drains once, at startup) and a single JSON line
+        # could be torn between the two readers.  Wait on response_dict instead,
+        # which the receive thread populates.
+        # (If we ARE the receive thread — its socket-error recovery path calls
+        # reconnect() — nobody else is reading, so fall through to the raw read.)
+        rx_thread = self.get_msg_thread
+        if (
+            rx_thread is not None
+            and rx_thread.is_alive()
+            and rx_thread is not threading.current_thread()
+        ):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if cur_cmdid in self.response_dict:
+                    return self.response_dict[cur_cmdid]
+                time.sleep(0.1)
+            return None
+
+        with self._socket_write_lock:
+            sock = self.s
+        prev_timeout = sock.gettimeout() if sock else None
+        deadline = time.monotonic() + timeout
+        buf = self._auth_leftover  # unprocessed bytes (may hold a partial line)
+        carry = ""  # complete, non-matching lines to hand back to the reader
+        self._auth_leftover = ""
+        try:
+            if sock:
+                sock.settimeout(1.0)
+            while time.monotonic() < deadline:
+                # During a mid-session re-auth (e.g. reconnect from the
+                # heartbeat thread) the receive thread is already running and
+                # may consume our reply into response_dict before we can read
+                # it off the socket.  Accept it from either place.
+                if cur_cmdid in self.response_dict:
+                    self._auth_leftover = carry + buf
+                    return self.response_dict[cur_cmdid]
+                while "\r\n" in buf:
+                    line, buf = buf.split("\r\n", 1)
+                    parsed = None
+                    if line.strip():
+                        try:
+                            parsed = json.loads(self._decode_line(line))
+                        except Exception:
+                            parsed = None
+                    if (
+                        isinstance(parsed, dict)
+                        and parsed.get("id") == cur_cmdid
+                        and "Event" not in parsed
+                    ):
+                        self._auth_leftover = carry + buf
+                        self._on_verify_reply(parsed)
+                        return parsed
+                    carry += line + "\r\n"
+                try:
+                    chunk = sock.recv(1024 * 60) if sock else b""
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+        finally:
+            if sock and prev_timeout is not None:
+                try:
+                    sock.settimeout(prev_timeout)
+                except OSError:
+                    pass  # closed underneath us by a reconnect
+            if not self._auth_leftover:
+                self._auth_leftover = carry + buf
+        return None
+
     def authenticate(self) -> bool:
         """Perform 2-step authentication expected by firmware 7.18+.
 
         Returns True if authentication succeeded.
         """
+        # Buffer used to carry socket bytes read during the handshake over to
+        # the receive_message_thread (started after reconnect() returns).
+        # Inline auth runs right after a fresh socket was created, so any
+        # leftover from a previous connection is stale — discard it rather
+        # than replaying possibly-partial old-session bytes into the new
+        # stream.  (Heartbeat-driven retries never populate this buffer: with
+        # the receive thread running, _auth_rpc_sync waits on response_dict
+        # instead of reading the socket.)
+        self._auth_leftover = ""
         try:
-            self.logger.info("Requesting authentication challenge (get_verify_str)")
-            resp = self.send_message_param_sync({"method": "get_verify_str"})
+            self.logger.debug("Requesting authentication challenge (get_verify_str)")
+            resp = self._auth_rpc_sync("get_verify_str")
             challenge_str = ""
-            if isinstance(resp, dict):
-                challenge_str = resp.get("result", {}).get("str", "")
+            if isinstance(resp, dict) and isinstance(resp.get("result"), dict):
+                challenge_str = resp["result"].get("str", "")
 
             if not challenge_str:
-                self.logger.warning(f"No challenge string received: {resp}")
+                # debug: the busy-scope case repeats on every throttled retry;
+                # reconnect() already warns once per connection.
+                self.logger.debug(
+                    f"No auth challenge yet (scope busy?); will retry. response={resp}"
+                )
                 return False
 
-            self.logger.info("Signing challenge and sending verify_client")
+            self.logger.debug("Signing challenge and sending verify_client")
             signed = self._sign_challenge(challenge_str)
             verify_params = {"sign": signed, "data": challenge_str}
-            verify_resp = self.send_message_param_sync(
-                {"method": "verify_client", "params": verify_params}
-            )
+            verify_resp = self._auth_rpc_sync("verify_client", verify_params)
 
-            # Accept either result==0 or code==0 depending on firmware responses
+            # Accept either result==0 or code==0 depending on firmware responses.
+            # Firmware 9.75+ (app 3.4.0) replies with result={"key_envelope":
+            # {...}} (the wrapped session key for its encrypted-RPC layer)
+            # instead of result==0; success is then signalled by code==0.
             ok = False
+            has_envelope = False
             if isinstance(verify_resp, dict):
-                if verify_resp.get("result", verify_resp.get("code", -1)) == 0:
+                result = verify_resp.get("result", verify_resp.get("code", -1))
+                if result == 0:
                     ok = True
+                elif (
+                    isinstance(result, dict)
+                    and "key_envelope" in result
+                    and verify_resp.get("code", 0) == 0
+                ):
+                    ok = True
+                    has_envelope = True
 
             if not ok:
                 self.logger.warning(f"verify_client failed: {verify_resp}")
                 return False
 
+            # The envelope is only ever returned for a client the device has
+            # just verified, and pi_is_verified on 9.75+ also reflects the
+            # unit's hardware/licence check rather than this client, so it can
+            # read false for a verified connection.  Don't second-guess it.
+            if has_envelope:
+                if (
+                    rpc_crypto.wants_message_crypto(verify_resp["result"])
+                    and self._rpc_session is None
+                ):
+                    self.logger.error(
+                        f"{self.device_name}: the scope requires encrypted commands "
+                        "but its session key could not be unwrapped -- check that "
+                        "interop_pem is the key for this firmware."
+                    )
+                    return False
+                self.logger.info("Authentication successful")
+                return True
+
             # sanity check
             try:
-                verified = self.send_message_param_sync({"method": "pi_is_verified"})
-                is_verified = (
-                    verified.get("result", {}).get("is_verified", False)
-                    if isinstance(verified, dict)
-                    else False
+                verified = self._auth_rpc_sync("pi_is_verified")
+                result_val = (
+                    verified.get("result") if isinstance(verified, dict) else None
                 )
+                # Firmware returns result: True (boolean) directly, not {"is_verified": true}
+                if isinstance(result_val, bool):
+                    is_verified = result_val
+                elif isinstance(result_val, dict):
+                    is_verified = result_val.get("is_verified", False)
+                else:
+                    is_verified = False
                 if not is_verified:
                     self.logger.warning(
                         f"Device did not report verified after verify_client: {verified}"
@@ -282,6 +495,117 @@ class Seestar:
         except Exception as e:
             self.logger.warning(f"Authentication error: {e}")
             return False
+        finally:
+            # No reply, or an unusable one: stop holding commands back.
+            self._end_verify()
+
+    # Sent in plaintext even on an encrypted connection, and never held back.
+    _PLAINTEXT_METHODS = frozenset({"get_verify_str", "verify_client"})
+    # Longest a command waits for the verify_client reply (_auth_rpc_sync's
+    # timeout plus slack).
+    _VERIFY_WAIT_S = 10.0
+
+    def _end_verify(self) -> None:
+        self._verify_gate = False
+
+    def _on_verify_reply(self, parsed: dict) -> None:
+        """Install the session keys if ``parsed`` answers our verify_client.
+
+        Called by whichever code reads the socket, before it looks at the next
+        line: on firmware 10.03 that line is already encrypted.
+        """
+        request = self._verify_request
+        if request is None or parsed.get("id") != request[0] or "Event" in parsed:
+            return
+        session = None
+        result = parsed.get("result")
+        if parsed.get("code", 0) == 0 and rpc_crypto.wants_message_crypto(result):
+            try:
+                self._load_interop_pem()
+                session = rpc_crypto.RpcSession.from_envelope(
+                    self._interop_pem, request[1], result["key_envelope"]
+                )
+            except Exception as e:
+                self.logger.warning(f"Could not set up encrypted RPC: {e}")
+        with self._socket_write_lock:
+            # Unchanged unless the socket was retired or a new verify was sent.
+            if self._verify_request is request:
+                self._rpc_session = session
+                self._verify_request = None
+                self._verify_gate = False
+
+    def _decode_line(self, line: str) -> str:
+        """Decrypt one received line if it is encrypted. Plaintext lines (all of
+        older firmware, and a few 10.03 replies) pass through."""
+        if not line.startswith(rpc_crypto.PREFIX):
+            return line
+        session = self._rpc_session
+        if session is None:
+            raise rpc_crypto.RpcCryptoError("encrypted message without a session")
+        return session.decrypt(line)
+
+    # Minimum seconds between auth attempts. A busy scope keeps timing out
+    # get_verify_str (~10s each); throttle so we don't hammer while waiting for
+    # it to go idle, but stay responsive enough to authenticate at the first gap.
+    _AUTH_RETRY_INTERVAL_S = 10.0
+
+    def _maybe_authenticate(self) -> None:
+        """Best-effort, self-healing firmware auth, driven by the heartbeat loop.
+
+        Never disconnects: an unauthenticated socket still carries the event
+        stream, so a busy scope that can't answer get_verify_str yet is simply
+        retried later (throttled) rather than dropped. No-op when no interop PEM
+        is configured (auth is opt-in) or once already authenticated.
+        """
+        if self.is_authenticated:
+            return
+        if not getattr(Config, "seestar_interop_pem", ""):
+            return
+        now = time.time()
+        if now - self._last_auth_attempt < self._AUTH_RETRY_INTERVAL_S:
+            return
+        with self._conn_cond:
+            if self._reconnect_leader is not None:
+                return  # a reconnect is handshaking; it authenticates
+            sock = self.s
+        self._last_auth_attempt = now
+        # debug level: this repeats every retry interval while the scope is
+        # busy, which can be a multi-hour imaging session.
+        self.logger.debug("Attempting firmware authentication")
+        # No reconnect leadership here: this socket already carries traffic, and
+        # a busy scope can stall get_verify_str for ~8 s of every retry interval.
+        # Ordinary commands keep going out meanwhile, as they did before the
+        # retry. Only a fresh socket (reconnect) holds commands back for auth.
+        try:
+            ok = self.authenticate()
+        except Exception as e:
+            # authenticate() already guards its own errors; this is a last-resort
+            # net so a surprise never takes down the heartbeat loop or the socket.
+            self.logger.warning(
+                f"Authentication attempt raised (staying connected, will retry): {e}"
+            )
+            ok = False
+        if not ok:
+            self.logger.debug(
+                "Firmware authentication still busy; staying connected, will retry"
+            )
+        elif self._publish_authenticated(sock):
+            self.logger.info("Firmware authentication succeeded")
+        else:
+            # The socket was retired or replaced mid-handshake; a reconnect
+            # authenticates the new one itself.
+            self.logger.debug("Socket replaced during authentication; not reusing it")
+
+    def _publish_authenticated(self, sock: Optional[socket.socket]) -> bool:
+        """Mark the connection authenticated if ``sock`` is still the current
+        socket. Checked and set under ``_socket_write_lock``, the lock every
+        retire/disconnect path resets auth state under, so a socket retired
+        after a successful handshake can never be reported authenticated."""
+        with self._socket_write_lock:
+            if sock is None or self.s is not sock:
+                return False
+            self.is_authenticated = True
+            return True
 
     # scheduler state example: {"state":"working", "schedule_id":"abcdefg",
     #       "result":0, "error":"dummy error",
@@ -309,50 +633,188 @@ class Seestar:
         }
         self.logger.info(f"scheduler event state: {self.event_state['scheduler']}")
 
-    def heartbeat(
-        self,
-    ):  # I noticed a lot of pairs of test_connection followed by a get if nothing was going on
-        #    json_message("test_connection")
+    def heartbeat(self):
+        # The firmware closes a LAN connection after 15 s without received
+        # bytes; the spec's recommended keepalive is test_connection.
+        # scope_get_equ_coord is used instead because its reply keeps
+        # self.ra/self.dec current for the Alpaca RightAscension/Declination
+        # properties, so one request serves both purposes. Tradeoff: it is a
+        # live mount read relayed to the guider, and repeated read failures
+        # there can stop capture or mark the mount disconnected (seestar-spec,
+        # scope_get_ra_dec, READ).
         self.json_message("scope_get_equ_coord", id=420)
 
     def send_message(self, data):
+        from device.motion_authority import motion_kind
+
         try:
-            if self.s is None:
-                self.logger.warning("socket not initialized!")
-                time.sleep(3)
-                return False
-            # todo : don't send if not connected or socket is null?
-            if '"id":420' not in data:
-                self.logger.info(f"[{self.device_name}] scope send: {data.rstrip()}")
-            self.s.sendall(
-                data.encode()
-            )  # TODO: would utf-8 or unicode_escaped help here
-            return True
-        except socket.timeout:
-            return False
-        except socket.error as e:
-            # Don't bother trying to recover if watch events is False
-            self.logger.debug(f"Send socket error: {e}")
-            self.disconnect()
-            if self.is_watch_events and self.reconnect():
-                return self.send_message(data)
+            owner = self._motion.capture()
+            message = self._parse_outgoing(data)
+            kind = motion_kind(message)
+            for attempt in (1, 2):
+                if not self._wait_for_reconnect():
+                    return False
+                # The check and the write share the lock, so a close or swap of
+                # self.s cannot land between them.
+                # Fork trace: every non-heartbeat command at INFO. The firmware
+                # handshake (challenge signature / key envelope) stays at DEBUG so
+                # auth material never lands in the persistent log.
+                if '"id": 420' in data or any(
+                    f'"{m}"' in data for m in self._AUTH_METHODS
+                ):
+                    self.logger.debug(f"sending: {data}")
+                else:
+                    self.logger.info(
+                        f"[{self.device_name}] scope send: {data.rstrip()}"
+                    )
+                failure: Optional[OSError] = None
+                method = message.get("method")
+                deadline = time.monotonic() + self._VERIFY_WAIT_S
+                while True:
+                    with self._socket_write_lock, self._motion.lock:
+                        if kind and not self._motion.allowed(kind, owner):
+                            self.logger.warning(
+                                "Refusing stale or locked-out %s", method
+                            )
+                            return False
+                        sock = self.s
+                        held = (
+                            sock is not None
+                            and self._verify_gate
+                            and method not in self._PLAINTEXT_METHODS
+                        )
+                        if sock is not None and not held:
+                            try:
+                                # Encrypt under the lock: the scope rejects a
+                                # message whose counter arrives out of order.
+                                payload = data
+                                if method == "verify_client":
+                                    params = message.get("params") or {}
+                                    self._verify_request = (
+                                        message.get("id"),
+                                        params.get("data", ""),
+                                    )
+                                    self._verify_gate = True
+                                elif (
+                                    self._rpc_session is not None
+                                    and method not in self._PLAINTEXT_METHODS
+                                ):
+                                    payload = (
+                                        self._rpc_session.encrypt(data.rstrip("\r\n"))
+                                        + "\r\n"
+                                    )
+                                sock.sendall(
+                                    payload.encode()
+                                )  # TODO: would utf-8 or unicode_escaped help here
+                                return True
+                            except OSError as e:
+                                # Retire the socket before releasing the lock, so
+                                # no waiting writer can append to a half-written
+                                # stream.
+                                failure = e
+                                self._retire_socket_locked(sock)
+                    if not held:
+                        break
+                    # The receive thread must not wait: it reads the reply.
+                    if (
+                        threading.current_thread() is self.get_msg_thread
+                        or time.monotonic() >= deadline
+                    ):
+                        self.logger.warning(
+                            f"Not sent while authenticating: {data.strip()}"
+                        )
+                        return False
+                    time.sleep(0.05)
+                if sock is None:
+                    # Another writer may have just retired a failed socket. Join
+                    # its single-flight reconnect and retry, rather than drop
+                    # the command.
+                    if attempt == 1 and self.is_watch_events and self.reconnect():
+                        continue
+                    self.logger.warning("socket not initialized!")
+                    time.sleep(3)
+                    return False
+                # The write failed, possibly after part of the message went out.
+                # That socket was retired under the lock; never write to it again.
+                self.logger.debug(f"Send socket error: {failure}")
+                if not (self.is_watch_events and self.reconnect()):
+                    return False
+                if kind or isinstance(failure, socket.timeout):
+                    # A timed-out write may have reached the scope in part, so
+                    # report the failure rather than resend a possible duplicate.
+                    return False
             return False
         except Exception:
-            self.logger.error("General error trying to send message: ", data)
+            self.logger.error("General error trying to send message: %s", data)
             return False
 
+    @staticmethod
+    def _parse_outgoing(data: str) -> dict:
+        try:
+            message = json.loads(data)
+        except ValueError:
+            return {}
+        return message if isinstance(message, dict) else {}
+
     def socket_force_close(self) -> None:
-        if self.s:
-            try:
-                self.s.close()
-                self.s = None
-            except Exception:
-                pass
+        with self._socket_write_lock:
+            self._rpc_session = None
+            self._verify_request = None
+            self._verify_gate = False
+            sock, self.s = self.s, None
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    def _reset_connection_state(self) -> None:
+        """Per-connection state. A fresh socket must re-authenticate, and gets a
+        fresh chance before the auth-gap warning fires."""
+        self.is_connected = False
+        self.is_authenticated = False
+        self._rpc_session = None
+        self._verify_request = None
+        self._verify_gate = False
+        self._connection_had_sync_reply = False
+        self._consecutive_sync_timeouts = 0
+        self._auth_gap_logged = False
+        # Mount mode is per-connection too: the user can switch Alt/Az <-> EQ
+        # while the scope is powered off, so a reconnect must re-confirm it
+        # rather than keep reporting the previous session's mode.
+        with self.event_state_lock:
+            self.is_EQ_mode = False
+            self.is_EQ_mode_confirmed = False
+
+    def _retire_socket_locked(self, sock: socket.socket) -> None:
+        """Retire ``sock``; the caller holds ``_socket_write_lock``. Connection
+        state is reset only if it is still the current socket; a reconnect may
+        have replaced it."""
+        if self.s is sock:
+            self.s = None
+            self._reset_connection_state()
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+    def _drop_socket(self, sock: socket.socket) -> None:
+        """Retire ``sock``, a dead or poisoned socket."""
+        with self._socket_write_lock:
+            self._retire_socket_locked(sock)
 
     def disconnect(self) -> None:
-        # Disconnect tries to clean up the socket if it exists
-        self.is_connected = False
-        self.socket_force_close()
+        # Reset and close in one step under the write lock, so a concurrent
+        # auth publish (_publish_authenticated) lands either before the reset
+        # or sees the socket gone.
+        with self._socket_write_lock:
+            self._reset_connection_state()
+            sock, self.s = self.s, None
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
 
     def send_udp_intro(self) -> None:
         # {"id":1,"method":"scan_iscope","params":""}
@@ -392,45 +854,107 @@ class Seestar:
             if sock is not None:
                 sock.close()
 
-    def reconnect(self) -> bool:
-        if self.is_connected:
+    # How long an ordinary caller waits for an in-flight reconnect (connect plus
+    # the firmware handshake, up to ~25 s) before giving up.
+    _RECONNECT_WAIT_S = 45.0
+
+    def _wait_for_reconnect(self) -> bool:
+        """Wait (bounded) while another thread's reconnect is in flight.
+
+        Returns True when the socket may be used. False means the wait timed out,
+        or the caller is the receive thread, which must never block here: it has
+        to keep reading the handshake reply.
+        """
+        me = threading.current_thread()
+        deadline = time.monotonic() + self._RECONNECT_WAIT_S
+        with self._conn_cond:
+            while self._reconnect_leader is not None:
+                if self._reconnect_leader is me:
+                    return True
+                remaining = deadline - time.monotonic()
+                if me is self.get_msg_thread or remaining <= 0:
+                    return False
+                self._conn_cond.wait(remaining)
             return True
 
+    def reconnect(self, wait: bool = True) -> bool:
+        """Bring the scope connection up, single-flight.
+
+        One thread at a time (the leader) disconnects, opens a new socket and runs
+        the firmware handshake. A caller that finds a reconnect already in flight
+        waits for it (bounded) when ``wait`` is set, and otherwise returns False
+        at once. The receive thread passes wait=False: it must keep draining the
+        socket so the leader's handshake reply can arrive.
+        """
+        me = threading.current_thread()
+        with self._conn_cond:
+            leader = self._reconnect_leader
+            if leader is me:
+                return self.is_connected
+            if leader is None:
+                if self.is_connected:
+                    return True
+                self._reconnect_leader = me
+        if leader is not None:
+            if not wait:
+                return False
+            return self._wait_for_reconnect() and self.is_connected
+        try:
+            return self._connect_and_authenticate()
+        finally:
+            with self._conn_cond:
+                self._reconnect_leader = None
+                self._conn_cond.notify_all()
+
+    def _connect_and_authenticate(self) -> bool:
+        """Leader-only body of reconnect(). Runs with no lock held: the receive
+        thread keeps reading while the handshake waits for its reply."""
         try:
             self.logger.info(f"RECONNECTING {self.device_name}")
-
             self.disconnect()
 
             # send a udp message to satisfy seestar's guest mode to gain control properly
             self.send_udp_intro()
 
-            # note: the below isn't thread safe!  (Reconnect can be called from different threads.)
-            self.s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.s.settimeout(Config.timeout)
-            self.s.connect((self.host, self.port))
-            # self.s.settimeout(None)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(Config.timeout)
+                sock.connect((self.host, self.port))
+            except Exception:
+                sock.close()
+                raise
+            # Published only once connected. Ordinary senders are held back until
+            # the handshake below finishes, so no command reaches the scope early.
+            with self._socket_write_lock:
+                self.s = sock
             self.is_connected = True
-            # If an interop PEM key is configured, attempt firmware 7.18+ authentication
+            # If an interop PEM key is configured, attempt firmware 7.18+ auth
+            # inline so a fresh connection is authenticated before
+            # start_watch_thread() issues get_device_state etc.  Failure is
+            # non-fatal: a busy scope (mid-imaging) can stall get_verify_str,
+            # and an unauthenticated socket still carries the event stream, so
+            # closing the socket here would trade a working-but-unauthenticated
+            # connection for a connect -> auth-fail -> disconnect loop that
+            # kills live telemetry.  Stay connected and let the heartbeat loop
+            # retry via _maybe_authenticate() once the scope idles.
             try:
                 if getattr(Config, "seestar_interop_pem", ""):
-                    ok = self.authenticate()
-                    if not ok:
+                    if self.authenticate():
+                        # Only if this socket survived the handshake.
+                        self._publish_authenticated(sock)
+                    else:
+                        # Scope is likely busy; throttle the heartbeat retry so
+                        # we don't immediately stall on another handshake.
+                        self._last_auth_attempt = time.time()
                         self.logger.warning(
-                            "Authentication failed after connect; closing socket"
+                            "Authentication failed after connect; staying connected, will retry from heartbeat"
                         )
-                        self.disconnect()
-                        return False
             except Exception as e:
-                self.logger.warning(f"Authentication raised exception: {e}")
-                self.disconnect()
-                return False
-
-            return True
-        except socket.error:
-            self.socket_force_close()
-            self.is_connected = False
-            sleep(1)
-            return False
+                self._last_auth_attempt = time.time()
+                self.logger.warning(
+                    f"Authentication raised after connect (staying connected, will retry): {e}"
+                )
+            return self.is_connected
         except Exception:
             self.socket_force_close()
             self.is_connected = False
@@ -438,27 +962,54 @@ class Seestar:
             return False
 
     def get_socket_msg(self) -> str | None:
+        with self._socket_write_lock:
+            sock = self.s
         try:
-            if self.s is None:
-                self.logger.warning("socket not initialized!")
+            if sock is None:
+                if self._reconnect_leader is not None:
+                    # A reconnect is installing the socket; the reader loops back.
+                    return None
+                # No socket and nobody reconnecting. Once the heartbeat thread
+                # runs, wait quietly for its backed-off reconnect. Before that
+                # (it starts only after the initial sync call returns or times
+                # out), nothing else retries: a drop that hit during another
+                # thread's reconnect, which then gave up, would sit unrecovered
+                # (issue #798). So reconnect from here until the heartbeat
+                # takes over; the sleep below still paces failed attempts.
+                heartbeat = self.heartbeat_msg_thread
+                if (
+                    self.is_watch_events
+                    and (heartbeat is None or not heartbeat.is_alive())
+                    and self.reconnect(wait=False)
+                    and self.s is not None
+                ):
+                    return None
+                self.logger.debug("socket not initialized!")
                 time.sleep(3)
                 return None
-            data = self.s.recv(1024 * 60)  # comet data is >50kb
+            data = sock.recv(1024 * 60)  # comet data is >50kb
         except socket.timeout:
             self.logger.warning("Socket timeout")
             return None
         except socket.error as e:
-            # todo : if general socket error, close socket, and kick off reconnect?
             # todo : no route to host...
             self.logger.debug(f"Read socket error: {e}")
-            # todo : handle message failure
-            self.disconnect()
-            if self.is_watch_events and self.reconnect():
-                return self.get_socket_msg()
+            self._drop_socket(sock)
+            # Returns at once if another thread is already reconnecting; the
+            # reader then picks up the new socket on its next loop.
+            if self.is_watch_events:
+                self.reconnect(wait=False)
             return None
 
         data = data.decode("utf-8")
         if len(data) == 0:
+            # Peer closed the socket: treat it as a disconnect
+            # (drop + reconnect) instead of spinning on a dead
+            # socket that still reads as connected.
+            self.logger.debug("peer closed the scope socket")
+            self._drop_socket(sock)
+            if self.is_watch_events:
+                self.reconnect(wait=False)
             return None
 
         return data
@@ -476,7 +1027,7 @@ class Seestar:
             if view:
                 with self.lock:
                     self.view_state = view
-                # also todo : also update view_state_timestamp
+                    self.view_state_ts = time.monotonic()
             # else:
             #    self.view_state = {}
 
@@ -488,6 +1039,10 @@ class Seestar:
                 sleep(5)
                 continue
 
+            # Auth failure never drops the socket; if the inline attempt in
+            # reconnect() couldn't land (scope busy), retry here, throttled,
+            # until the scope goes idle.
+            self._maybe_authenticate()
             self.heartbeat()
             time.sleep(3)
 
@@ -557,18 +1112,36 @@ class Seestar:
             self._plate_solve_sync_lock.release()
 
     def receive_message_thread_fn(self) -> None:
-        msg_remainder = ""
+        # Pick up any bytes read during inline authentication (the handshake
+        # runs before this thread starts), so events streamed during auth
+        # aren't lost.
+        msg_remainder = self._auth_leftover
+        self._auth_leftover = ""
         while self.is_watch_events:
             threading.current_thread().last_run = datetime.now()
             # print("checking for msg")
             data = self.get_socket_msg()
-            if data:
-                msg_remainder += data
+            # get_socket_msg() may have reconnected on this thread, in which case
+            # the handshake read the new socket itself and parked whatever else
+            # arrived in _auth_leftover. Only this thread reads the socket now,
+            # so nobody else touches it. Those bytes come from the new socket, so
+            # any partial line still held from the old one is dropped.
+            leftover, self._auth_leftover = self._auth_leftover, ""
+            if leftover:
+                msg_remainder = leftover
+            if data or leftover:
+                msg_remainder += data or ""
                 first_index = msg_remainder.find("\r\n")
 
                 while first_index >= 0:
                     first_msg = msg_remainder[0:first_index]
                     msg_remainder = msg_remainder[first_index + 2 :]
+                    try:
+                        first_msg = self._decode_line(first_msg)
+                    except rpc_crypto.RpcCryptoError as e:
+                        self.logger.warning(f"Dropping unreadable message: {e}")
+                        first_index = msg_remainder.find("\r\n")
+                        continue
                     try:
                         parsed_data = json.loads(first_msg)
                     except Exception as e:
@@ -578,7 +1151,12 @@ class Seestar:
 
                     if "jsonrpc" in parsed_data:
                         # {"jsonrpc":"2.0","Timestamp":"9507.244805160","method":"scope_get_equ_coord","result":{"ra":17.093056,"dec":34.349722},"code":0,"id":83}
-                        if parsed_data.get("method") != "scope_get_equ_coord":
+                        # Auth replies (challenge / key envelope) stay out of the INFO log.
+                        recv_method = parsed_data.get("method")
+                        if (
+                            recv_method != "scope_get_equ_coord"
+                            and recv_method not in self._AUTH_METHODS
+                        ):
                             self.logger.info(
                                 f"[{self.device_name}] scope recv: {parsed_data}"
                             )
@@ -586,6 +1164,13 @@ class Seestar:
                             self.update_equ_coord(parsed_data)
                         if parsed_data["method"] == "get_view_state":
                             self.update_view_state(parsed_data)
+                        # Refresh the cached mount mode from EVERY get_device_state
+                        # reply (sync, async, reauth wait, late after a sync
+                        # timeout), before publishing it below so a sync waiter
+                        # that wakes on response_dict already sees the update.
+                        if parsed_data["method"] == "get_device_state":
+                            self._update_eq_mode_from_device_state(parsed_data)
+                        self._on_verify_reply(parsed_data)
                         # keep a running queue of last 100 responses for sync call results
                         self.response_dict[parsed_data["id"]] = parsed_data
 
@@ -600,11 +1185,17 @@ class Seestar:
                         else:
                             self.logger.debug(f"received : {parsed_data}")
                         event_name = parsed_data["Event"]
-                        self.event_state[event_name] = parsed_data
+                        self._record_event(event_name, parsed_data)
 
                         # {'Event': 'EqModePA', 'Timestamp': '740.411562378', 'state': 'working', 'lapse_ms': 0, 'route': []}
                         # {'Event': 'EqModePA', 'Timestamp': '6359.231750447', 'state': 'fail', 'error': 'fail to operate', 'code': 207, 'lapse_ms': 80471, 'route': []}
                         # {'Event': 'EqModePA', 'Timestamp': '876.787472028', 'state': 'complete', 'lapse_ms': 80653, 'total': 2.256415, 'x': -1.041047, 'y': -2.001906, 'route': []}
+                        # Firmware sends a SECOND "complete" event after the
+                        # gyro-assist follow-up phase that carries no x/y at
+                        # all, e.g. {'Event': 'EqModePA', 'state': 'complete',
+                        # 'lapse_ms': 22437, 'route': []} - keep the
+                        # previously measured pa_error in that case instead
+                        # of crashing or clobbering it.
 
                         if event_name == "EqModePA" and "state" in parsed_data:
                             if parsed_data["state"] == "working":
@@ -614,21 +1205,23 @@ class Seestar:
                                 self.cur_pa_error_x = None
                                 self.cur_pa_error_y = None
                             elif parsed_data["state"] == "complete":
-                                self.cur_pa_error_x = parsed_data["x"]
-                                self.cur_pa_error_y = parsed_data["y"]
+                                if "x" in parsed_data and "y" in parsed_data:
+                                    self.cur_pa_error_x = parsed_data["x"]
+                                    self.cur_pa_error_y = parsed_data["y"]
                         elif (
                             event_name == "Simu_Stack"
                         ):  # The stack event is normally received in the imaging code, but the simulator will send them here
                             # Stack event is used to update the stack status from the simulator
-                            if "stack_status" in parsed_data:
-                                self.event_state["Stack"] = {
-                                    "Event": "Stack",
-                                    "stacked_frame": parsed_data["stacked_frame"],
-                                    "dropped_frame": parsed_data["dropped_frame"],
-                                }
-                            self.event_state.pop(
-                                "Simu_Stack", None
-                            )  # Remove the Simu_Stack event to avoid confusion
+                            with self.event_state_lock:
+                                if "stack_status" in parsed_data:
+                                    self.event_state["Stack"] = {
+                                        "Event": "Stack",
+                                        "stacked_frame": parsed_data["stacked_frame"],
+                                        "dropped_frame": parsed_data["dropped_frame"],
+                                    }
+                                self.event_state.pop(
+                                    "Simu_Stack", None
+                                )  # Remove the Simu_Stack event to avoid confusion
 
                         for cb in self.event_callbacks:
                             if (
@@ -642,21 +1235,49 @@ class Seestar:
                     first_index = msg_remainder.find("\r\n")
             time.sleep(0.1)
 
+    # Auto-allocated command ids start here. The ids callers pin themselves
+    # (the heartbeat's 420, an explicit 0) sit below it.
+    _FIRST_AUTO_CMDID = 10000
+
+    def _claim_cmdid(self, requested: Any) -> Any:
+        """Return the command id to send.
+
+        ``requested`` None gets the next auto id, skipping any id a caller has
+        pinned. Otherwise the caller's own id is used as-is (0 included); one
+        inside the auto range is reserved so the counter never hands it out.
+        """
+        with self._cmdid_lock:
+            if requested is None:
+                cmdid = next(self._cmdids)
+                while cmdid in self._reserved_cmdids:
+                    cmdid = next(self._cmdids)
+                return cmdid
+            if isinstance(requested, int) and requested >= self._FIRST_AUTO_CMDID:
+                self._reserved_cmdids.add(requested)
+        # A reply already stored under a pinned id answers an earlier message
+        # (the heartbeat re-sends 420 every few seconds). Drop it, so a sync
+        # caller waits for the reply to this message instead of returning that.
+        self.response_dict.pop(requested, None)
+        return requested
+
+    def _send_json(self, data: dict[str, Any]) -> tuple[int, bool]:
+        """Stamp a command id into ``data`` (see _claim_cmdid) and write it to
+        the scope. Returns (id, sent)."""
+        data["id"] = self._claim_cmdid(data.get("id"))
+        sent = self.send_message(json.dumps(data) + "\r\n")
+        return data["id"], sent
+
     def json_message(self, instruction: str, **kwargs):
-        with self._send_lock:
-            data = {"id": self.cmdid, "method": instruction, **kwargs}
-            self.cmdid += 1
-            json_data = json.dumps(data)
-            self.send_message(json_data + "\r\n")
+        self._send_json({"id": None, "method": instruction, **kwargs})
 
     def send_message_param(self, data: MessageParams) -> int:
         data = self.transform_message_for_verify(data)
-        with self._send_lock:
-            cur_cmdid = data.get("id") or self.cmdid
-            data["id"] = cur_cmdid
-            self.cmdid += 1  # can this overflow?  not in JSON...
-            json_data = json.dumps(data)
-            self.send_message(json_data + "\r\n")
+        cur_cmdid, sent = self._send_json(data)
+        if sent is False:
+            from device.motion_authority import motion_kind
+
+            if motion_kind(data):
+                return -1
         return cur_cmdid
 
     def should_inject_verify(self) -> bool:
@@ -690,20 +1311,13 @@ class Seestar:
                     return data
 
                 if isinstance(existing_params, list):
-                    # Firmware 7.06+ (2706+) rejects verify wrapping on list
-                    # params too: scope_goto with [[ra, dec], "verify"] returns
-                    # code 108 "expected float param". The device is
-                    # SSL-authenticated (is_verified: True) so list-param
-                    # commands don't need verify injection on 7.06+ — same
-                    # rationale as the dict-params path above.
-                    if getattr(self, "firmware_ver_int", 0) >= 2706:
-                        return data
+                    # Positional params (e.g. scope_goto's [ra, dec] before task 2,
+                    # set_control_value's ["gain", value]) must stay a flat list with
+                    # "verify" appended. Wrapping them in another list (e.g.
+                    # [[ra, dec], "verify"]) makes firmware >= 2706 reject the whole
+                    # payload as "expected float/object param" (code 107/108).
                     if existing_params and existing_params[-1] == "verify":
                         return data
-
-                if data.get("method") == "set_wheel_position" and isinstance(
-                    existing_params, list
-                ):
                     data["params"] = existing_params + ["verify"]
                 else:
                     data["params"] = [existing_params, "verify"]
@@ -736,6 +1350,12 @@ class Seestar:
             }
         else:
             cur_cmdid = self.send_message_param(data)
+            if cur_cmdid == -1:
+                return {
+                    "method": data["method"],
+                    "error": "Motion command not confirmed by writer",
+                    "unconfirmed": True,
+                }
 
         start = time.time()
         last_slow = start
@@ -749,6 +1369,7 @@ class Seestar:
                         f"Failed to wait for message response.  {elapsed} seconds. {cur_cmdid=} {data=}"
                     )
                     data["result"] = "Error: Exceeded allotted wait time for result"
+                    self._note_sync_timeout()
                     return data
                 else:
                     self.logger.warning(
@@ -768,6 +1389,7 @@ class Seestar:
         # timeout path returns above without polluting the RTT samples.
         self._record_rtt(time.time() - start)
         self.logger.debug(f"response is {self.response_dict[cur_cmdid]}")
+        self._note_sync_reply()
         return self.response_dict[cur_cmdid]
 
     def _record_rtt(self, latency_s: float) -> None:
@@ -819,29 +1441,139 @@ class Seestar:
             "last_ms": last_ms,
         }
 
-    def get_event_state(self, params=None):
-        if "scheduler" not in self.event_state:
-            self.event_state["scheduler"] = {}
-        self.event_state["scheduler"]["Event"] = "Scheduler"
-        self.event_state["scheduler"]["state"] = self.schedule["state"]
-        self.event_state["scheduler"]["is_stacking"] = self.schedule.get(
-            "is_stacking", False
-        )
-        self.event_state["scheduler"]["is_stacking_paused"] = self.schedule.get(
-            "is_stacking_paused", False
-        )
+    def _update_eq_mode_from_device_state(self, response) -> bool:
+        """Cache mount mode from a get_device_state reply.
 
-        if "3PPA" in self.event_state:
-            self.event_state["3PPA"]["eq_offset_alt"] = self.cur_pa_error_y
-            self.event_state["3PPA"]["eq_offset_az"] = self.cur_pa_error_x
-        if params is not None and "event_name" in params:
-            event_name = params["event_name"]
-            if event_name in self.event_state:
-                result = self.event_state[event_name]
-            else:
-                result = {}
+        Confirms only when the reply actually carries a bool/int
+        ``mount.equ_mode``; an absent, empty, partial or malformed mount block
+        (e.g. ``null`` or the string ``"false"``, which is truthy) leaves the
+        mode unconfirmed, so get_event_state never exposes it as real. Returns
+        True if updated.
+        """
+        result = response.get("result") if isinstance(response, dict) else None
+        mount = result.get("mount") if isinstance(result, dict) else None
+        equ_mode = mount.get("equ_mode") if isinstance(mount, dict) else None
+        if not isinstance(equ_mode, int):  # bool is an int subclass
+            return False
+        # Under the lock get_event_state reads these with, so a poller never
+        # sees confirmed=True next to the previous mode.
+        with self.event_state_lock:
+            self.is_EQ_mode = bool(equ_mode)
+            self.is_EQ_mode_confirmed = True
+        return True
+
+    # No-reply sync timeouts on a fresh connection before we log the auth-gap
+    # diagnostic. This is 1, not several: a cold-start-busy scope and an
+    # unauthenticated one look identical no matter how many timeouts you
+    # count, and internal startup (guest_mode_init) only issues a single sync
+    # call before it gives up on firmware_ver_int == 0 -- waiting for more
+    # would mean this rarely fires without something else (a browser tab,
+    # an Alpaca/ASCOM client) also polling the device.
+    _AUTH_GAP_TIMEOUT_THRESHOLD = 1
+
+    def _note_sync_reply(self) -> None:
+        """Record that this connection got a sync reply; clears any auth-gap state."""
+        self._consecutive_sync_timeouts = 0
+        if not self._connection_had_sync_reply:
+            self._connection_had_sync_reply = True
+        if self._auth_gap_logged:
+            self._auth_gap_logged = False
+            self.logger.info(f"{self.device_name}: scope is answering commands again.")
+
+    def _note_sync_timeout(self) -> None:
+        """Track a sync-call timeout and, once this connection has strung
+        together several with zero replies, log a clear diagnostic instead of
+        timing out silently forever.  Gated on "never had a reply" so a scope
+        that's merely busy mid-imaging (which already had working replies
+        earlier in the connection) never trips this."""
+        if self._connection_had_sync_reply:
+            return
+        self._consecutive_sync_timeouts += 1
+        if (
+            self._auth_gap_logged
+            or self._consecutive_sync_timeouts < self._AUTH_GAP_TIMEOUT_THRESHOLD
+        ):
+            return
+        self._auth_gap_logged = True
+        if getattr(Config, "seestar_interop_pem", ""):
+            self.logger.error(
+                f"{self.device_name}: the scope has not answered a single command "
+                "since connecting, even though interop_pem is configured. "
+                "Authentication is likely failing (wrong key, or the firmware "
+                "rejected verify_client) -- check the interop_pem path/contents, "
+                "or authenticate via seestar-proxy and the Seestar app instead."
+            )
         else:
-            result = self.event_state
+            self.logger.error(
+                f"{self.device_name}: the scope has not answered a single command "
+                "since connecting -- it is only streaming events. Recent "
+                "firmware requires authentication before it will reply to "
+                "anything else. Set interop_pem in config.toml, or authenticate "
+                "via seestar-proxy and the Seestar app, to restore control. (If "
+                "the scope is genuinely just busy on a cold start, this clears "
+                "on its own once it answers anything.)"
+            )
+
+    def get_event_state(self, params=None):
+        with self.event_state_lock:
+            if "scheduler" not in self.event_state:
+                self.event_state["scheduler"] = {}
+            self.event_state["scheduler"]["Event"] = "Scheduler"
+            self.event_state["scheduler"]["state"] = self.schedule["state"]
+            self.event_state["scheduler"]["is_stacking"] = self.schedule.get(
+                "is_stacking", False
+            )
+            self.event_state["scheduler"]["is_stacking_paused"] = self.schedule.get(
+                "is_stacking_paused", False
+            )
+
+            # Mount mode is not carried by any firmware event, but we cache it from
+            # get_device_state (is_EQ_mode). Inject it here, like the scheduler
+            # block, so pollers get it without a blocking RPC to the scope
+            # (get_device_state times out during imaging). The block and its
+            # equ_mode key are always present for existing pollers, but equ_mode
+            # is None until actually read from the device (equ_mode_confirmed):
+            # never expose the unconfirmed default as a real mode.
+            if "mount" not in self.event_state:
+                self.event_state["mount"] = {}
+            self.event_state["mount"]["Event"] = "Mount"
+            self.event_state["mount"]["equ_mode"] = (
+                self.is_EQ_mode if self.is_EQ_mode_confirmed else None
+            )
+            self.event_state["mount"]["equ_mode_confirmed"] = self.is_EQ_mode_confirmed
+
+            if "EqModePA" in self.event_state:
+                self.event_state["3PPA"] = dict(self.event_state["EqModePA"])
+                # The source dict still carries its own "Event": "EqModePA" field.
+                # Classic UI's eventstatus.html matches cards via Jinja's
+                # selectattr('Event', 'equalto', '3PPA'), which inspects this
+                # embedded field rather than the event_state key -- so it must be
+                # corrected to "3PPA" or the PolarAlign card never matches, even
+                # after polar align genuinely completes.
+                self.event_state["3PPA"]["Event"] = "3PPA"
+            if "3PPA" in self.event_state:
+                self.event_state["3PPA"]["eq_offset_alt"] = self.cur_pa_error_y
+                self.event_state["3PPA"]["eq_offset_az"] = self.cur_pa_error_x
+            if params is not None and "event_name" in params:
+                event_name = params["event_name"]
+                if event_name in self.event_state:
+                    # Copy, not a reference -- callers (e.g. EventStatus.on_get)
+                    # must not hold a live view into event_state once the lock
+                    # is released.
+                    result = dict(self.event_state[event_name])
+                else:
+                    result = {}
+            else:
+                # A snapshot copy, not the live dict: EventStatus.on_get iterates
+                # this with .items() on the ALP request thread while
+                # IncomingMsgThread concurrently inserts new top-level keys for
+                # each previously-unseen firmware Event name -- iterating the
+                # live dict raises "RuntimeError: dictionary changed size during
+                # iteration" during an active goto's event burst (confirmed via
+                # tests/system/test_flow.py::test_goto failing every run against
+                # the emulator, event_state never reaching the caller as
+                # anything but an empty/partial render).
+                result = dict(self.event_state)
         return self.json_result("get_event_state", 0, result)
 
     # return if this device can control as master
@@ -851,17 +1583,84 @@ class Seestar:
             client_master = self.event_state["Client"].get("is_master", True)
         return client_master
 
-    def get_altaz_from_eq(self, in_ra, in_dec, obs_time):
-        if self.site_altaz_frame is None:
+    def get_altaz_from_eq(self, in_ra, in_dec, obs_time, location=None):
+        """(alt, az) in degrees for JNow (ra, dec) at ``obs_time``.
+
+        ``location`` overrides the cached ``site_altaz_frame`` (used by the
+        sun pre-flight when start-up has not run yet). With neither, returns
+        the [9999.9, 9999.9] "frame not ready" sentinel.
+        """
+        if location is None:
+            location = self.site_altaz_frame
+        if location is None:
             self.logger.warning("SCC has a rouge thread trying to call BPA error!")
             return [9999.9, 9999.9]
         radec = Util.parse_coordinate(is_j2000=False, in_ra=in_ra, in_dec=in_dec)
         # Convert RA/Dec to Alt/Az
-        altaz = radec.transform_to(
-            AltAz(obstime=obs_time, location=self.site_altaz_frame)
-        )
+        altaz = radec.transform_to(AltAz(obstime=obs_time, location=location))
         self.logger.info(f"coord in az-alt: {altaz.az.deg}, {altaz.alt.deg}")
         return [altaz.alt.deg, altaz.az.deg]
+
+    @staticmethod
+    def _at_current_position(params) -> bool:
+        """A mosaic item with RA and Dec -1 images where the scope already points."""
+        ra, dec = params["ra"], params["dec"]
+        return not isinstance(ra, str) and ra == -1 and dec == -1
+
+    def is_hidden_by_horizon(self, target_name, coord) -> bool:
+        """Whether the scheduler should skip ``target_name``, below the horizon now.
+
+        Only with ``horizon_skip_hidden_targets`` set. The horizon is the
+        configured profile, flat at 0 degrees without one, plus
+        ``horizon_margin``.
+        """
+        if not Config.horizon_skip_hidden_targets:
+            return False
+        # An unusable file is logged once by the horizon module, not per item.
+        profile, _error = horizon.configured_profile()
+        try:
+            result = horizon.visibility(coord, profile, Config.horizon_margin)
+        except Exception as e:
+            # Never let the check stop an unattended night: keep the target.
+            self.logger.warning(f"Horizon check failed, {target_name} kept: {e}")
+            return False
+        if result is None:
+            self.logger.warning(
+                "Horizon check skipped: the site location is not set (lat / long are 0)."
+            )
+            return False
+        if result["visible"]:
+            return False
+        self.logger.info(
+            f"{target_name} is below the horizon: altitude {result['altitude']}, "
+            f"azimuth {result['azimuth']}, horizon {result['horizon']} "
+            f"+ margin {result['margin']} degrees. Moving to next schedule item if any."
+        )
+        return True
+
+    def is_panel_hidden_by_horizon(self, panel_name, ra_hours, dec_deg) -> bool:
+        """``is_hidden_by_horizon`` for a mosaic panel centred on JNow
+        ``ra_hours``, ``dec_deg``; a panel whose position cannot be computed
+        is kept."""
+        if not Config.horizon_skip_hidden_targets:
+            return False
+        try:
+            coord = Util.parse_coordinate(False, ra_hours, dec_deg)
+        except Exception as e:
+            self.logger.warning(f"Horizon check failed, {panel_name} kept: {e}")
+            return False
+        return self.is_hidden_by_horizon(panel_name, coord)
+
+    def _publish_skipped_item(self, item_type, target_name):
+        """Show a schedule item skipped behind the horizon in the scheduler
+        state, until the next item starts."""
+        item_state: SchedulerItemState = {
+            "type": item_type,
+            "schedule_item_id": self.schedule.get("current_item_id", "UNKNOWN"),
+            "target_name": target_name,
+            "action": "skipped: below the local horizon",
+        }
+        self.update_scheduler_state_obj(item_state)
 
     def get_pa_error(self, param):
         if self.cur_pa_error_x is None or self.cur_pa_error_y is None:
@@ -902,10 +1701,12 @@ class Seestar:
         #    data = {"id":cmdid, "method":"set_setting", "params":{"exp_ms":{"stack_l":x_stack_l,"continuous":x_continuous}, "stack_dither":{"pix":d_pix,"interval":d_interval,"enable":d_enable}, "stack_lenhance":l_enhance, "heater_enable":heater_enable}}
         data: MessageParams = {
             "method": "set_setting",
-            "params": {"exp_ms": {"stack_l": x_stack_l, "continuous": x_continuous}},
-            "stack_lenhance": l_enhance,
-            "auto_3ppa_calib": True,
-            "auto_power_off": False,
+            "params": {
+                "exp_ms": {"stack_l": x_stack_l, "continuous": x_continuous},
+                "stack_lenhance": l_enhance,
+                "auto_3ppa_calib": True,
+                "auto_power_off": False,
+            },
         }
 
         result = self.send_message_param_sync(data)
@@ -942,147 +1743,221 @@ class Seestar:
         return result
 
     def stop_goto_target(self):
-        if self.is_goto():
-            return self.stop_slew()
-        return "goto stopped already: no action taken"
+        with self._admission_lock:
+            if not self.is_goto():
+                # A preflight may still be running before the local claim.
+                self._motion.preempt()
+                return "goto stopped already: no action taken"
+        return self.stop_slew()
+
+    def force_stop_goto(self):
+        """Unconditional stop + force-clear of all goto state.
+
+        Use when the user-facing goto is wedged — e.g. AutoGoto plate-
+        solve has been retrying indefinitely (typical indoors / cloudy)
+        and the AutoGoto event state is stuck on ``working``, so
+        subsequent ``goto_target`` calls are rejected with "mount is in
+        goto routine". Sends the firmware ``iscope_stop_view`` and
+        force-clears every internal flag ``is_goto()`` /
+        ``goto_target()`` consult, so the next goto is accepted
+        immediately.
+
+        Returns ``{"ok": <bool>, "stop_slew_result": <firmware reply>}``
+        where ``ok`` is False if the firmware stop command could not be
+        sent. Idempotent: safe to call when no goto is in flight.
+        """
+        # Use the standard stop_slew (iscope_stop_view stage:AutoGoto).
+        # An earlier attempt to use iscope_stop_view WITHOUT stage as a
+        # "stronger" reset turned out to side-trigger the firmware's
+        # SecondView / Sleep mode, so the next iscope_start_view would
+        # silently go to ContinuousExposure (live preview) instead of
+        # firing AutoGoto. The narrower stage:AutoGoto stop avoids
+        # that. The key value-add of force_stop_goto is therefore
+        # NOT a different firmware command but the force-clearing of
+        # local Python-side state below, so that is_goto() returns
+        # False immediately and the next goto_target is accepted
+        # without waiting for firmware events to flow back.
+        command = self._goto
+        result = None
+        try:
+            result = self.stop_slew()
+        except Exception as exc:
+            self.logger.warning("force_stop_goto: stop_slew raised %s", exc)
+        with self._admission_lock:
+            if command is not self._goto:
+                return {"ok": motion_reply_ok(result), "stop_slew_result": result}
+            self.mark_goto_status_as_stopped()
+            self.mark_op_state("goto_target", "stopped")
+        # Also clear the cached "PlateSolve fail" indicator so the
+        # status panel doesn't keep showing stale red after the
+        # operator has explicitly unwound the goto. The firmware
+        # never resends a PlateSolve event in response to
+        # iscope_stop_view; it only updates when a new plate-solve
+        # runs. Same reasoning for the lingering Exposure-AutoGoto
+        # tag that the eventstatus widget surfaces.
+        for stale_key in ("PlateSolve", "Exposure", "ContinuousExposure"):
+            try:
+                if stale_key in self.event_state:
+                    self.event_state[stale_key]["state"] = "stopped"
+            except Exception as exc:
+                self.logger.debug(
+                    "force_stop_goto: clearing %s state raised %s", stale_key, exc
+                )
+        self.logger.info("force_stop_goto: cleared local goto state")
+        return {"ok": motion_reply_ok(result), "stop_slew_result": result}
 
     def mark_goto_status_as_start(self):
         self.mark_op_state("AutoGoto", "start")
 
     def mark_goto_status_as_stopped(self):
+        if self._goto and self._goto.event == "ScopeGoto":
+            self.mark_op_state("ScopeGoto", "stopped")
         self.mark_op_state("AutoGoto", "stopped")
 
     def is_goto(self):
-        try:
-            event_watch = "AutoGoto"
-            self.logger.debug(
-                f"{event_watch} status is {self.event_state[event_watch]['state']}"
-            )
+        with self.event_state_lock:
             return (
-                self.event_state[event_watch]["state"] == "working"
-                or self.event_state[event_watch]["state"] == "start"
+                self._goto_stops > 0
+                or self.event_state.get("AutoGoto", {}).get("state")
+                in ("working", "start")
+                or (
+                    self._goto is not None
+                    and self._goto.event == "ScopeGoto"
+                    and self.event_state.get("ScopeGoto", {}).get("state")
+                    in ("working", "start")
+                )
             )
-        except (KeyError, TypeError):
-            return False
 
     def is_goto_completed_ok(self):
-        try:
-            return self.event_state["AutoGoto"]["state"] == "complete"
-        except (KeyError, TypeError):
-            return False
+        event = self._goto.event if self._goto else "AutoGoto"
+        return self.event_state.get(event, {}).get("state") == "complete"
 
-    # synchronise call. Will return only if there's result
     def goto_target(self, params):
-        if self.is_goto():
-            self.logger.info("Failed to goto target: mount is in goto routine.")
+        # Capture motion ownership before parsing and preflight. A stop
+        # during either may invalidate this request before its socket write.
+        send = self._motion.bind(self._send_goto)
+        try:
+            parsed = Util.parse_coordinate(
+                params["is_j2000"], params["ra"], params["dec"]
+            )
+            in_ra = float(parsed.ra.hour)
+            in_dec = float(parsed.dec.deg)
+            if not math.isfinite(in_ra) or not math.isfinite(in_dec):
+                raise ValueError("Non-finite coordinates")
+        except (TypeError, KeyError, ValueError, OverflowError) as exc:
+            self.logger.warning("Invalid goto coordinates: %s", exc)
             return False
-        self.mark_goto_status_as_start()
-
-        is_j2000 = params["is_j2000"]
-        in_ra = params["ra"]
-        in_dec = params["dec"]
-        parsed_coord = Util.parse_coordinate(is_j2000, in_ra, in_dec)
-        in_ra = parsed_coord.ra.hour
-        in_dec = parsed_coord.dec.deg
-        target_name = params.get("target_name", "unknown")
-        self.logger.info(
-            "%s: going to target... %s %s %s",
-            self.device_name,
-            target_name,
-            in_ra,
-            in_dec,
-        )
+        if not self._radec_sun_safe(in_ra, in_dec, "goto_target"):
+            return False
 
         data: MessageParams = {
             "method": "iscope_start_view",
             "params": {
                 "mode": "star",
                 "target_ra_dec": [in_ra, in_dec],
-                "target_name": target_name,
+                "target_name": params.get("target_name", "unknown"),
                 "lp_filter": False,
             },
         }
-        self.mark_op_state("goto_target", "stopped")
+        if params.get("mosaic"):
+            # Capture setup resets the frame when the goto carries none.
+            data["params"]["mosaic"] = params["mosaic"]
+        return send(data, "AutoGoto")
 
-        result = self.send_message_param_sync(data)
-        return "error" not in result
+    def _send_goto(self, data, event):
+        with self._admission_lock:
+            if self.is_goto():
+                self.logger.info("Failed to goto target: mount is in goto routine.")
+                return False
+            command = _GotoCommand(event)
+            with self.event_state_lock:
+                self._goto = command
+                self.event_state[event] = {"Event": event, "state": "start"}
+            self._goto_waiter.command = command
 
-    # {"method":"scope_goto","params":[1.2345,75.0]}
+        try:
+            reply = self.send_message_param_sync(data)
+        except Exception as exc:
+            self.logger.warning("No goto acknowledgement: %s", exc)
+            reply = None
+
+        if motion_reply_ok(reply):
+            return not command.cancelled and command.terminal in (None, "complete")
+        if (
+            isinstance(reply, dict)
+            and not reply.get("unconfirmed")
+            and (reply.get("error") is not None or reply.get("code", 0) != 0)
+        ):
+            with self._admission_lock:
+                if self._goto is command and command.terminal is None:
+                    self.mark_op_state(event, "fail")
+        else:
+            # Silence/timeout is ambiguous. Do not admit another slew until
+            # the scope has acknowledged a stop or sent a terminal event.
+            self._reconcile_goto(command)
+        return False
+
+    def _reconcile_goto(self, command):
+        try:
+            self.stop_slew(_expected=command)
+        except Exception as exc:
+            self.logger.warning("No goto stop acknowledgement: %s", exc)
+
+    def _radec_sun_safe(self, in_ra, in_dec, label="scope_goto") -> bool:
+        """Validate a sky target at this scope's site before claiming a goto."""
+        from device import sun_safety as ss
+
+        if ss.sun_safety_is_locked_out(self.device_num):
+            return False
+        if not Config.sun_avoidance_enabled:
+            return True
+        try:
+            from astropy.time import Time as _AstropyTime
+
+            site = ss.scope_site(self.device_num, self.site_altaz_frame)
+            if ss._location_is_unset(site.lat_deg, site.lon_deg):
+                self.logger.warning(
+                    "%s refused: observer location is not set or invalid", label
+                )
+                return False
+            kwargs = {}
+            if self.site_altaz_frame is None:
+                kwargs["location"] = EarthLocation(
+                    lat=site.lat_deg * u.deg, lon=site.lon_deg * u.deg, height=10 * u.m
+                )
+            alt, az = map(
+                float,
+                self.get_altaz_from_eq(in_ra, in_dec, _AstropyTime.now(), **kwargs),
+            )
+            if not -90 <= alt <= 90 or not math.isfinite(az):
+                return False
+            safe, reason = ss.is_sun_safe(az % 360, alt, **ss.sun_options(site))
+        except Exception as exc:
+            self.logger.warning(
+                "%s refused: sun-safety pre-flight failed: %s", label, exc
+            )
+            return False
+        if not safe:
+            self.logger.warning("%s refused: %s", label, reason)
+        return safe
+
+    # {"method":"scope_goto","params":{"ra":1.2345,"dec":75.0}}
     def _slew_to_ra_dec(self, params):
         in_ra = params[0]
         in_dec = params[1]
         self.logger.info(f"slew to {in_ra}, {in_dec}")
 
-        # Pre-flight sun-avoidance check. Convert (ra, dec) → sky
-        # (az, alt) via the already-wired astropy frame, then refuse
-        # if inside the sun cone.
-        #
-        # Fail-safe: any unexpected exception refuses the slew — better
-        # a false refusal than a sun-pointing slew. The only genuine
-        # fall-through is the [9999.9, 9999.9] sentinel from
-        # get_altaz_from_eq (signals the astropy frame has not yet been
-        # initialised during boot); during that window the
-        # SunSafetyMonitor is the runtime backstop. Mirrors the
-        # fail-safe pattern used by the other pre-flight sites
-        # (streaming_controller.track, live_tracker._auto_slew,
-        # rotation_calibration._slew_to_target, and the runtime
-        # velocity_controller.speed_move wrapper).
-        try:
-            from astropy.time import Time as _AstropyTime
-
-            alt_az = self.get_altaz_from_eq(in_ra, in_dec, _AstropyTime.now())
-            alt_deg = float(alt_az[0])
-            az_deg = float(alt_az[1])
-        except Exception as exc:
-            self.logger.warning(
-                "scope_goto refused (ra=%s dec=%s): sun-safety pre-flight "
-                "failed to compute altaz: %s",
-                in_ra,
-                in_dec,
-                exc,
-            )
-            return False
-        if abs(alt_deg) >= 91.0:
-            # 9999.9 sentinel: astropy frame not yet initialised. The
-            # SunSafetyMonitor is the runtime backstop in this window.
-            self.logger.info(
-                "scope_goto sun pre-flight skipped (astropy frame not ready)"
-            )
-        else:
-            try:
-                from device.sun_safety import is_sun_safe as _is_sun_safe
-
-                sun_safe, sun_reason = _is_sun_safe(az_deg % 360.0, alt_deg)
-            except Exception as exc:
-                self.logger.warning(
-                    "scope_goto refused (ra=%s dec=%s → az=%.1f° alt=%.1f°): "
-                    "is_sun_safe raised: %s",
-                    in_ra,
-                    in_dec,
-                    az_deg,
-                    alt_deg,
-                    exc,
-                )
-                return False
-            if not sun_safe:
-                self.logger.warning(
-                    "scope_goto refused (ra=%s dec=%s → az=%.1f° alt=%.1f°): %s",
-                    in_ra,
-                    in_dec,
-                    az_deg,
-                    alt_deg,
-                    sun_reason,
-                )
-                return False
-
-        data: MessageParams = {"method": "scope_goto", "params": [in_ra, in_dec]}
-        self.mark_op_state("goto_target", "stopped")
-        result = self.send_message_param_sync(data)
-        if "error" in result:
-            self.logger.warning("Error while trying to move: %s", result)
+        # Pre-flight sun-avoidance check (see _radec_sun_safe).
+        send = self._motion.bind(self._send_goto)
+        if not self._radec_sun_safe(in_ra, in_dec, "scope_goto"):
             return False
 
-        return self.wait_end_op("goto_target")
+        data: MessageParams = {
+            "method": "scope_goto",
+            "params": {"ra": in_ra, "dec": in_dec},
+        }
+        # A raw scope_goto emits ScopeGoto, without an AutoGoto plate solve.
+        return send(data, "ScopeGoto") and self.wait_end_op("goto_target")
 
     def sync_target(self, params):
         if self.schedule["state"] != "stopped" and self.schedule["state"] != "complete":
@@ -1096,7 +1971,10 @@ class Seestar:
         in_ra = params[0]
         in_dec = params[1]
         self.logger.info("%s: sync to target... %s %s", self.device_name, in_ra, in_dec)
-        data: MessageParams = {"method": "scope_sync", "params": [in_ra, in_dec]}
+        data: MessageParams = {
+            "method": "scope_sync",
+            "params": {"ra": in_ra, "dec": in_dec},
+        }
         result = self.send_message_param_sync(data)
         if "error" in result:
             self.logger.info(f"Failed to sync: {result}")
@@ -1104,61 +1982,90 @@ class Seestar:
             sleep(2)
         return result
 
-    def stop_slew(self):
-        self.logger.info("%s: stopping slew...", self.device_name)
-        data: MessageParams = {
-            "method": "iscope_stop_view",
-            "params": {"stage": "AutoGoto"},
-        }
-        return self.send_message_param_sync(data)
-
-    def _move_scope_sun_safe(self) -> bool:
-        """Pre-flight sun-avoidance for manual (ASCOM MoveAxis) jogs.
-
-        Reads the current encoder pointing (`scope_get_horiz_coord`) and
-        refuses the move when it lies inside the sun cone. Encoder (az, el)
-        approximates sky (az, el): exact after rotation calibration,
-        conservative otherwise — the same convention as the other pre-flight
-        sites (`_slew_to_ra_dec`, `live_tracker._pre_slew`). Returns True to
-        proceed, False to refuse.
-
-        Fail-safe policy mirrors `_slew_to_ra_dec`: a definite unsafe verdict
-        (or an is_sun_safe error) refuses; a genuinely-missing encoder reading
-        falls through (the SunSafetyMonitor is the runtime backstop).
-        """
+    def stop_slew(self, *, _expected=None):
+        """Stop the current motion, or reconcile only a specific timed-out goto."""
+        with self._admission_lock:
+            command = self._goto
+            if _expected is None:
+                self._motion.preempt()
+            elif command is not _expected or command.terminal or self._goto_stops:
+                return None
+            if command and not command.terminal:
+                command.cancelled = True
+            # A terminal event can arrive during this RPC. Keep admission
+            # closed until the stop can no longer affect a newer command.
+            self._goto_stops += 1
         try:
-            resp = self.send_message_param_sync({"method": "scope_get_horiz_coord"})
-            result = resp.get("result") if isinstance(resp, dict) else None
-            alt_deg = float(result[0])
-            az_deg = float(result[1])
-        except (TypeError, ValueError, IndexError, KeyError, AttributeError):
-            self.logger.info(
-                "move_scope sun pre-flight skipped (no horiz coord reading)"
+            result = self.send_message_param_sync(
+                {"method": "iscope_stop_view", "params": {"stage": "AutoGoto"}}
             )
-            return True
-        if not (math.isfinite(alt_deg) and math.isfinite(az_deg)):
-            self.logger.info(
-                "move_scope sun pre-flight skipped (non-finite horiz coord)"
-            )
+            confirmed = motion_reply_ok(result)
+            if command and command.event == "ScopeGoto" and not command.terminal:
+                # A view-stop acknowledgement alone cannot establish that a
+                # raw mount slew ended. Check the firmware's mount state.
+                state = self.send_message_param_sync({"method": "get_device_state"})
+                info = state.get("result") if isinstance(state, dict) else None
+                mount = info.get("mount") if isinstance(info, dict) else None
+                confirmed = isinstance(mount, dict) and mount.get("move_type") == "none"
+            with self._admission_lock:
+                if confirmed and (command is None or not command.terminal):
+                    self.mark_goto_status_as_stopped()
+                elif not confirmed:
+                    self.logger.warning(
+                        "Unconfirmed stop; waiting for a terminal event."
+                    )
+            return result
+        finally:
+            with self._admission_lock:
+                self._goto_stops -= 1
+
+    def _move_scope_sun_safe(self, angle=None, speed=None, dur=None) -> bool:
+        """Check the complete manual jog in calibrated sky coordinates."""
+        from device import sun_safety as ss
+        from device.live_tracker import load_session_mount_frame
+
+        if not Config.sun_avoidance_enabled:
             return True
         try:
-            from device.sun_safety import is_sun_safe as _is_sun_safe
-
-            sun_safe, sun_reason = _is_sun_safe(az_deg % 360.0, alt_deg)
+            site = ss.scope_site(self.device_num, self.site_altaz_frame)
+            if ss._location_is_unset(site.lat_deg, site.lon_deg):
+                return False
+            read = ss.make_scope_altaz_reader(
+                lambda method: self.send_message_param_sync({"method": method})
+            )
+            point = read()
+            if point is None:
+                return False
+            options = ss.sun_options(site)
+            sun_az, sun_alt = ss.compute_sun_altaz(
+                lat_deg=site.lat_deg, lon_deg=site.lon_deg
+            )
+            if not math.isfinite(sun_az) or not -90 <= sun_alt <= 90:
+                return False
+            if sun_alt < options["alt_threshold_deg"]:
+                return True
+            frame = load_session_mount_frame(self.device_num, required=True)
+            points = (
+                [point]
+                if angle is None or speed is None
+                else ss.jog_path_points(
+                    *point, angle, speed, 3 if dur is None else dur, step_deg=0.25
+                )
+            )
+            safe, reason = ss.path_is_sun_safe(
+                (ss.rotate_pointing(frame, *p) for p in points), **options
+            )
+            if not safe:
+                self.logger.warning("move_scope refused: %s", reason)
+            return safe
         except Exception as exc:
-            self.logger.warning("move_scope refused: is_sun_safe raised: %s", exc)
-            return False
-        if not sun_safe:
             self.logger.warning(
-                "move_scope refused (az=%.1f° alt=%.1f°): %s",
-                az_deg,
-                alt_deg,
-                sun_reason,
+                "move_scope refused: jog path sun check failed: %s", exc
             )
             return False
-        return True
 
-    # {"method":"scope_speed_move","params":{"speed":4000,"angle":270,"dur_sec":10}}
+    # {"method":"scope_speed_move","params":{"speed":1440,"angle":270,"dur_sec":10}}
+    # angle: direction in degrees; speed: native units, firmware clamps at 1440.
     def move_scope(self, in_angle: int, in_speed: int, in_dur=3):
         self.logger.debug(
             "%s: moving slew angle: %s, speed: %s, dur: %s",
@@ -1167,13 +2074,15 @@ class Seestar:
             in_speed,
             in_dur,
         )
-        if self.is_goto():
+        send = self._motion.bind(self.send_message_param_sync)
+        if in_speed != 0 and self.is_goto():
             self.logger.warning("Failed to move scope: mount is in goto routine.")
             return False
 
         # Sun-safety: refuse manual jogs while the SunSafetyMonitor holds the
         # emergency lockout (it owns the mount during an active jog-away), and
-        # refuse when the current pointing is inside the sun-avoidance cone.
+        # refuse when the current pointing, or the forward-simulated jog path,
+        # is inside the sun-avoidance cone.
         # The goto path (`_slew_to_ra_dec`) and the velocity_controller
         # speed_move wrapper apply the same guard. A stop (speed 0) normally
         # must always pass: refusing it would keep the motor running on the
@@ -1184,12 +2093,12 @@ class Seestar:
         if in_speed != 0:
             from device.sun_safety import sun_safety_is_locked_out
 
-            if sun_safety_is_locked_out():
+            if sun_safety_is_locked_out(self.device_num):
                 self.logger.warning(
                     "Failed to move scope: sun-safety emergency lockout active."
                 )
                 return False
-            if not self._move_scope_sun_safe():
+            if not self._move_scope_sun_safe(in_angle, in_speed, in_dur):
                 return False
         else:
             # in_speed == 0 is a stop. While the SunSafetyMonitor's emergency
@@ -1211,8 +2120,9 @@ class Seestar:
             "method": "scope_speed_move",
             "params": {"speed": in_speed, "angle": in_angle, "dur_sec": in_dur},
         }
-        self.send_message_param_sync(data)
-        return True
+        if in_speed == 0:
+            self._motion.preempt()
+        return motion_reply_ok(send(data))
 
     def _start_auto_focus(self):
         self.logger.info("start auto focus...")
@@ -1386,6 +2296,12 @@ class Seestar:
     def start_stack(self, params=None):
         if params is None:
             params = {"gain": Config.init_gain, "restart": True}
+        stack_type = params.get("stack_type")
+        if stack_type:
+            self.logger.info("Setting stack type: %s", stack_type)
+            self.send_message_param_sync(
+                {"method": "set_stack_type", "params": {"type": stack_type}}
+            )
         result = self.send_message_param_sync(
             {"method": "iscope_start_stack", "params": {"restart": params["restart"]}}
         )
@@ -1449,8 +2365,11 @@ class Seestar:
     #       }
 
     def start_up_thread_fn(self, params, is_from_schedule=False):
-        try:
+        with self._admission_lock:
+            if self._scheduler_cancelled.is_set():
+                return
             self.schedule["state"] = "working"
+        try:
             self.logger.info("start up sequence begins ...")
             self.play_sound(80)
             self.schedule["item_number"] = (
@@ -1474,7 +2393,7 @@ class Seestar:
                 "sec": now.second,
                 "time_zone": tz_name,
             }
-            date_data: MessageParams = {"method": "pi_set_time", "params": [date_json]}
+            date_data: MessageParams = {"method": "pi_set_time", "params": date_json}
 
             do_AF = params.get("auto_focus", False)
             do_3PPA = params.get("3ppa", False)
@@ -1533,7 +2452,11 @@ class Seestar:
             self.logger.info(msg)
             self.event_state["scheduler"]["cur_scheduler_item"]["action"] = msg
 
-            self.logger.info(self.send_message_param_sync(date_data))
+            time_result = self.send_message_param_sync(date_data)
+            if "error" in time_result:
+                self.logger.warning(f"Failed to set scope time: {time_result}")
+            else:
+                self.logger.info(f"Set scope time: {time_result}")
             response = self.send_message_param_sync(loc_data)
             if "error" in response:
                 self.logger.error(f"Failed to set location: {response}")
@@ -1554,16 +2477,19 @@ class Seestar:
                 }
             )
 
-            # save frames setting
-            self.send_message_param_sync(
-                {
-                    "method": "set_stack_setting",
-                    "params": {
-                        "save_discrete_ok_frame": Config.init_save_good_frames,
-                        "save_discrete_frame": Config.init_save_all_frames,
-                    },
-                }
+            # save frames setting: set_setting {"stack": ...} is the documented
+            # path; set_stack_setting is kept as a fallback for older firmware.
+            save_frames = {
+                "save_discrete_ok_frame": Config.init_save_good_frames,
+                "save_discrete_frame": Config.init_save_all_frames,
+            }
+            response = self.send_message_param_sync(
+                {"method": "set_setting", "params": {"stack": save_frames}}
             )
+            if not isinstance(response, dict) or "error" in response:
+                self.send_message_param_sync(
+                    {"method": "set_stack_setting", "params": save_frames}
+                )
 
             # Put this here for people not running PA
             self.set_setting(
@@ -1581,11 +2507,9 @@ class Seestar:
             self.firmware_ver_int = response["result"]["device"]["firmware_ver_int"]
             self.logger.info(f"Firmware version: {self.firmware_ver_int}")
 
-            # Update EQ mode from actual device state; config value may not reflect the mount
-            if "mount" in response.get("result", {}):
-                self.is_EQ_mode = response["result"]["mount"].get(
-                    "equ_mode", self.is_EQ_mode
-                )
+            # EQ mode from actual device state; config value may not reflect the
+            # mount. The receive thread already cached it from this reply.
+            if self.is_EQ_mode_confirmed:
                 self.logger.info(f"EQ mode from device state: {self.is_EQ_mode}")
 
             if do_3PPA and not self.is_EQ_mode:
@@ -1700,71 +2624,134 @@ class Seestar:
             if self.schedule["state"] == "stopping":
                 self.schedule["state"] = "stopped"
                 self.play_sound(82)
-            elif not is_from_schedule:
+            elif not is_from_schedule and not self._scheduler_cancelled.is_set():
                 self.schedule["state"] = "complete"
                 self.play_sound(82)
 
+    def _item_cancelled(self):
+        return (
+            self.schedule["state"] != "working"
+            or self.schedule["is_skip_requested"]
+            or self._scheduler_cancelled.is_set()
+        )
+
     def pause_scheduler(self, params):
-        self.logger.info("pausing scheduler...")
-        if (
-            self.schedule["state"] == "working"
-            and self.schedule["is_stacking"]
-            and not self.schedule["is_stacking_paused"]
-        ):
+        with self._admission_lock:
+            exposure = self._exposure
+            if (
+                self._item_cancelled()
+                or not self.schedule["is_stacking"]
+                or self.schedule["is_stacking_paused"]
+                or (
+                    exposure
+                    and (exposure.closing or not exposure.transition_done.is_set())
+                )
+            ):
+                return self.json_result(
+                    "pause_scheduler", -1, "Scheduler is not stacking."
+                )
+            if exposure:
+                exposure.transition_done.clear()
+                exposure.pause()
             self.schedule["is_stacking_paused"] = True
-            self.logger.info(
-                "confirmed scheduler is stacking, so stop for further instrctions."
-            )
+        try:
             return self.stop_stack()
-        else:
-            self.logger.warning("scheduler is not stacking, so nothing to pause")
-            return self.json_result("pause_scheduler", -1, "Scheduler is not stacking.")
+        finally:
+            if exposure:
+                exposure.transition_done.set()
 
     def continue_scheduler(self, params):
-        self.logger.info("continue scheduler...")
-        if (
-            self.schedule["state"] == "working"
-            and not self.schedule["is_stacking"]
-            and self.schedule["is_stacking_paused"]
-        ):
-            self.schedule["is_stacking_paused"] = False
-            self.logger.info(
-                "confirmed scheduler was paused stacking, so continue stacking now.."
-            )
-            result = self.start_stack({"restart": False})
-            if result:
-                return self.json_result("continue_scheduler", 0, "")
-            else:
+        with self._admission_lock:
+            exposure = self._exposure
+            if (
+                self._item_cancelled()
+                or self.schedule["is_stacking"]
+                or not self.schedule["is_stacking_paused"]
+                or (
+                    exposure
+                    and (exposure.closing or not exposure.transition_done.is_set())
+                )
+            ):
+                return self.json_result(
+                    "continue_scheduler", -1, "Scheduler is not paused."
+                )
+            if exposure:
+                exposure.transition_done.clear()
+        try:
+            if not self.start_stack({"restart": False}):
                 return self.json_result(
                     "continue_scheduler", -1, "Failed to continue stacking."
                 )
-        else:
-            self.logger.warning("scheduler was not paused, so nothing to do")
-            return self.json_result(
-                "pause_scheduler", -1, "Scheduler was not paused stacking."
-            )
+            with self._admission_lock:
+                if exposure:
+                    exposure.resume()
+                self.schedule.update(is_stacking_paused=False, is_stacking=True)
+            return self.json_result("continue_scheduler", 0, "")
+        finally:
+            if exposure:
+                exposure.transition_done.set()
 
     def skip_scheduler_cur_item(self, params):
-        self.logger.info("skipping scheduler item...")
-        if (
-            self.schedule["state"] == "working"
-            and not self.schedule["is_skip_requested"]
-        ):
-            cur_item_num = self.schedule["item_number"]
-            self.logger.info(
-                f"confirmed scheduler is working, so skip current item {cur_item_num} by stopping the scheduler first."
-            )
+        with self._admission_lock:
+            if self._item_cancelled():
+                return self.json_result(
+                    "skip_scheduler_cur_item", -1, "No active item or already skipping."
+                )
+            # The capture worker owns the stack. Do not discard its cleanup
+            # obligation by clearing is_stacking here.
             self.schedule["is_skip_requested"] = True
-            self.schedule["is_stacking_paused"] = False
-            self.schedule["is_stacking"] = False
-            return self.json_result(
-                "skip_scheduler_cur_item", 0, "Requested to skip current item."
-            )
+        return self.json_result(
+            "skip_scheduler_cur_item", 0, "Requested to skip current item."
+        )
 
-        else:
-            msg = "scheduler is not working or skip was already requested, so nothing to skip"
-            self.logger.warning(msg)
-            return self.json_result("skip_scheduler_cur_item", -1, msg)
+    def _capture_panel(self, params, seconds, item_remaining):
+        """Own one stack from startup through cleanup, including stop/skip."""
+        exposure = Exposure(seconds)
+        item = self.event_state["scheduler"]["cur_scheduler_item"]
+        with self._admission_lock:
+            if self._item_cancelled() or self._exposure is not None:
+                return False
+            self._exposure = exposure
+            # Pausing is allowed only once stack setup (including gain) ends.
+            exposure.transition_done.clear()
+        started = False
+        try:
+            if not self.start_stack(params):
+                item["action"] = "Failed to start stacking."
+                self.logger.warning(item["action"])
+                return False
+            with self._admission_lock:
+                self.schedule["is_stacking"] = True
+                exposure.resume()
+                exposure.transition_done.set()
+                started = True
+            while True:
+                with self._admission_lock:
+                    if self._item_cancelled():
+                        return False
+                    remaining = exposure.remaining()
+                    item["panel_remaining_time_s"] = math.ceil(remaining)
+                    item["item_remaining_time_s"] = math.ceil(
+                        max(0, item_remaining - seconds + remaining)
+                    )
+                    if remaining <= 0:
+                        return True
+                threading.current_thread().last_run = datetime.now()
+                time.sleep(min(1.0, remaining))
+        finally:
+            with self._admission_lock:
+                exposure.closing = True
+            # A concurrent resume can finish after a skip. Wait until its
+            # outcome is known before deciding whether a stop is necessary.
+            if started:
+                exposure.transition_done.wait()
+            try:
+                if self.schedule["is_stacking"]:
+                    self.stop_stack()
+            finally:
+                with self._admission_lock:
+                    self.schedule.update(is_stacking=False, is_stacking_paused=False)
+                    self._exposure = None
 
     def action_set_dew_heater(self, params):
         response = self.send_message_param_sync(
@@ -1809,18 +2796,27 @@ class Seestar:
                 "Need to be master client to start up sequence.",
             )
 
-        move_up_dec_thread = threading.Thread(
-            name=f"start-up-thread:{self.device_name}",
-            target=lambda: self.start_up_thread_fn(params, False),
-        )
-        move_up_dec_thread.start()
+        with self._admission_lock:
+            if (
+                self.schedule["state"] not in ("stopped", "complete")
+                or self._scheduler_thread_alive()
+            ):
+                return self.json_result(
+                    "start_up_sequence", -1, "Device is busy. Try later."
+                )
+            response = self._launch_scheduler(
+                self.schedule.copy(), 0, lambda: self.start_up_thread_fn(params, False)
+            )
+            if response is not self.schedule:
+                return response
         return self.json_result("start_up_sequence", 0, "Sequence started.")
 
     # {"method":"set_sequence_setting","params":[{"group_name":"Kai_goto_target_name"}]}
     def set_target_name(self, name):
-        req: MessageParams = {"method": "set_sequence_setting"}
-        params = {"group_name": name}
-        req["params"] = [params]
+        req: MessageParams = {
+            "method": "set_sequence_setting",
+            "params": [{"group_name": name}],
+        }
         return self.send_message_param_sync(req)
 
     # scheduler state example: {"state":"working", "schedule_id":"abcdefg",
@@ -1848,14 +2844,14 @@ class Seestar:
             center_Dec = parsed_coord.dec.deg
 
             # 60s for the star
-            time_remaining = exposure_time_per_segment * num_segments - 60.0
+            time_remaining = exposure_time_per_segment * num_segments + 60.0
 
             item_state: SchedulerItemState = {
                 "type": "spectra",
                 "schedule_item_id": self.schedule["current_item_id"],
                 "target_name": target_name,
                 "action": "slew to target",
-                "item_total_time_s": exposure_time_per_segment,
+                "item_total_time_s": time_remaining,
                 "item_remaining_time_s": time_remaining,
             }
             self.update_scheduler_state_obj(item_state)
@@ -1864,63 +2860,40 @@ class Seestar:
                 center_RA = self.ra
                 center_Dec = self.dec
             else:
-                # move to target
-                self._slew_to_ra_dec([center_RA, center_Dec])
+                if self._item_cancelled() or not self._slew_to_ra_dec(
+                    [center_RA, center_Dec]
+                ):
+                    return
 
-            # take one minute exposure for the star
-            if self.schedule["state"] != "working":
-                self.schedule["state"] = "stopped"
+            if self._item_cancelled():
                 return
             self.set_target_name(target_name + "_star")
-            if not self.start_stack(stack_params):
+            item_state["action"] = "stack for reference star for 60 seconds"
+            if not self._capture_panel(stack_params, 60, time_remaining):
                 return
-            self.event_state["scheduler"]["cur_scheduler_item"]["action"] = (
-                "stack for reference star for 60 seconds"
-            )
-            time.sleep(60)
-            self.stop_stack()
             time_remaining -= 60
-            self.event_state["scheduler"]["cur_scheduler_item"][
-                "item_remaining_time_s"
-            ] = time_remaining
 
             # capture spectra
-            cur_dec = center_Dec
-            for index in range(len(spacing)):
-                if self.schedule["state"] != "working":
-                    self.schedule["state"] = "stopped"
+            for index, offset in enumerate(spacing):
+                if self._item_cancelled():
                     return
-                cur_dec = center_Dec + spacing[index]
                 self.send_message_param_sync(
                     {
                         "method": "set_setting",
                         "params": {"stack_lenhance": is_LP[index]},
                     }
                 )
-                self._slew_to_ra_dec([center_RA, cur_dec])
-                self.set_target_name(target_name + "_spec_" + str(index + 1))
-                if not self.start_stack(stack_params):
+                if self._item_cancelled() or not self._slew_to_ra_dec(
+                    [center_RA, center_Dec + offset]
+                ):
                     return
-                self.event_state["scheduler"]["cur_scheduler_item"]["action"] = (
-                    f"stack for spectra at spacing index {index}"
-                )
-                count_down = exposure_time_per_segment
-                while count_down > 0:
-                    if self.schedule["state"] != "working":
-                        self.stop_stack()
-                        self.schedule["state"] = "stopped"
-                        return
-                    elif self.schedule["is_skip_requested"]:
-                        self.logger.info("requested to skip. Stopping spectra_thread.")
-                        return
-                    time_remaining -= count_down
-                    time.sleep(10)
-                    count_down -= 10
-                    time_remaining -= 10
-                    self.event_state["scheduler"]["cur_scheduler_item"][
-                        "item_remaining_time_s"
-                    ] = time_remaining
-                self.stop_stack()
+                self.set_target_name(target_name + "_spec_" + str(index + 1))
+                item_state["action"] = f"stack for spectra at spacing index {index}"
+                if not self._capture_panel(
+                    stack_params, exposure_time_per_segment, time_remaining
+                ):
+                    return
+                time_remaining -= exposure_time_per_segment
 
             self.logger.info("Finished spectra mosaic.")
             self.event_state["scheduler"]["cur_scheduler_item"][
@@ -1933,14 +2906,13 @@ class Seestar:
     # {"target_name":"kai_Vega", "ra":-1.0, "dec":-1.0, "is_use_lp_filter_too":true, "panel_time_sec":600, "grating_lines":300}
     def start_spectra_item(self, params):
         self.is_cur_scheduler_item_working = False
-        if self.schedule["state"] != "working":
+        if self._item_cancelled():
             self.logger.info("Run Scheduler is stopping")
-            self.schedule["state"] = "stopped"
             return
         self.is_cur_scheduler_item_working = True
         self.mosaic_thread = threading.Thread(
             name=f"spectra-thread:{self.device_name}",
-            target=lambda: self.spectra_thread_fn(params),
+            target=self._motion.bind(lambda: self.spectra_thread_fn(params)),
         )
         self.mosaic_thread.start()
         return "spectra mosiac started"
@@ -1952,15 +2924,17 @@ class Seestar:
         save_target_name: str,
         is_use_autofocus: bool,
         is_use_LP_filter: bool,
+        mosaic: Optional[dict[str, float]] = None,
     ) -> bool:
-        result = self.goto_target(
-            {
-                "ra": cur_ra,
-                "dec": cur_dec,
-                "is_j2000": False,
-                "target_name": save_target_name,
-            }
-        )
+        goto_params: dict[str, Any] = {
+            "ra": cur_ra,
+            "dec": cur_dec,
+            "is_j2000": False,
+            "target_name": save_target_name,
+        }
+        if mosaic:
+            goto_params["mosaic"] = mosaic
+        result = self.goto_target(goto_params)
         if result:
             result = self.wait_end_op("goto_target")
 
@@ -2001,6 +2975,8 @@ class Seestar:
         selected_panels,
         num_tries,
         retry_wait_s,
+        stack_type="DeepSky",
+        check_horizon=False,
     ):
         try:
             spacing_result = Util.mosaic_next_center_spacing(
@@ -2023,7 +2999,7 @@ class Seestar:
             if nDec % 2 == 0:
                 center_Dec += delta_Dec / 2
 
-            sleep_time_per_panel = round(panel_time_sec)
+            sleep_time_per_panel = panel_time_sec
 
             item_remaining_time_s = sleep_time_per_panel * num_panels
             item_state: SchedulerItemState = {
@@ -2046,7 +3022,6 @@ class Seestar:
                 for index_ra in range(nRA):
                     if self.schedule["state"] != "working":
                         self.logger.info("Mosaic mode was requested to stop. Stopping")
-                        self.schedule["state"] = "stopped"
                         return
                     if self.schedule["is_skip_requested"]:
                         self.logger.info(
@@ -2057,6 +3032,22 @@ class Seestar:
                     # check if we are doing a subset of the panels
                     panel_string = str(index_ra + 1) + str(index_dec + 1)
                     if is_use_selected_panels and panel_string not in panel_set:
+                        cur_ra += delta_RA
+                        continue
+
+                    # The item check covers the centre; a panel of a larger
+                    # mosaic can still be hidden, and its goto or plate-solve
+                    # would fail: skip it, checked when its turn comes.
+                    if (
+                        check_horizon
+                        and nRA * nDec > 1
+                        and self.is_panel_hidden_by_horizon(
+                            f"{target_name}_{panel_string}", cur_ra, cur_dec
+                        )
+                    ):
+                        self.event_state["scheduler"]["cur_scheduler_item"][
+                            "action"
+                        ] = f"panel {panel_string} skipped: below the local horizon"
                         cur_ra += delta_RA
                         continue
 
@@ -2088,6 +3079,8 @@ class Seestar:
                     )
 
                     for try_index in range(num_tries):
+                        if self._item_cancelled():
+                            return
                         try_count = try_index + 1
                         self.event_state["scheduler"]["cur_scheduler_item"][
                             "action"
@@ -2108,7 +3101,7 @@ class Seestar:
                             if try_count < num_tries:
                                 # wait as requested before the next try
                                 for i in range(round(retry_wait_s / 5)):
-                                    if self.schedule["state"] != "working":
+                                    if self._item_cancelled():
                                         self.logger.info(
                                             "Scheduler was requested to stop. Stopping at current mosaic."
                                         )
@@ -2117,7 +3110,6 @@ class Seestar:
                                         ][
                                             "action"
                                         ] = "Scheduler was requested to stop. Stopping at current mosaic."
-                                        self.schedule["state"] = "stopped"
                                         return
                                     else:
                                         waited_time = i * 5
@@ -2146,55 +3138,18 @@ class Seestar:
                     # be sure we are using the right target name before we stack
                     self.set_target_name(save_target_name)
 
-                    if not self.start_stack({"gain": gain, "restart": True}):
-                        msg = "Failed to start stacking."
-                        self.logger.warning(msg)
-                        self.event_state["scheduler"]["cur_scheduler_item"][
-                            "action"
-                        ] = msg
-
+                    captured = self._capture_panel(
+                        {"gain": gain, "restart": True, "stack_type": stack_type},
+                        sleep_time_per_panel,
+                        item_remaining_time_s,
+                    )
+                    item_remaining_time_s -= sleep_time_per_panel
+                    if not captured:
+                        if self._item_cancelled():
+                            return
                         cur_ra += delta_RA
                         continue
 
-                    panel_remaining_time_s = sleep_time_per_panel
-                    for i in range(round(sleep_time_per_panel / 5)):
-                        self.event_state["scheduler"]["cur_scheduler_item"][
-                            "panel_remaining_time_s"
-                        ] = panel_remaining_time_s
-                        self.event_state["scheduler"]["cur_scheduler_item"][
-                            "item_remaining_time_s"
-                        ] = item_remaining_time_s
-                        threading.current_thread().last_run = datetime.now()
-
-                        if self.schedule["state"] != "working":
-                            self.logger.info(
-                                "Scheduler was requested to stop. Stopping at current mosaic."
-                            )
-                            self.event_state["scheduler"]["cur_scheduler_item"][
-                                "action"
-                            ] = "Scheduler was requested to stop. Stopping at current mosaic."
-                            self.stop_stack()
-                            self.schedule["state"] = "stopped"
-                            self.event_state["scheduler"]["cur_scheduler_item"][
-                                "panel_remaining_time_s"
-                            ] = 0
-                            self.event_state["scheduler"]["cur_scheduler_item"][
-                                "item_remaining_time_s"
-                            ] = 0
-                            return
-                        elif self.schedule["is_skip_requested"]:
-                            self.logger.info(
-                                "current mosaic stacking was requested to skip. Stopping at current mosaic."
-                            )
-                            return
-
-                        time.sleep(5)
-                        panel_remaining_time_s -= 5
-                        item_remaining_time_s -= 5
-                    self.event_state["scheduler"]["cur_scheduler_item"][
-                        "panel_remaining_time_s"
-                    ] = 0
-                    self.stop_stack()
                     msg = "Stacking operation finished " + save_target_name
                     self.logger.info(msg)
                     self.event_state["scheduler"]["cur_scheduler_item"]["action"] = msg
@@ -2211,9 +3166,8 @@ class Seestar:
     def start_mosaic_item(self, params: dict[str, Any]) -> None:
         self.is_cur_scheduler_item_working = False
 
-        if self.schedule["state"] != "working":
+        if self._item_cancelled():
             self.logger.info("Run Scheduler is stopping")
-            self.schedule["state"] = "stopped"
             return
 
         target_name = params["target_name"]
@@ -2236,6 +3190,7 @@ class Seestar:
         selected_panels = params.get("selected_panels", "")
         num_tries = params.get("num_tries", 1)
         retry_wait_s = params.get("retry_wait_s", 300)
+        stack_type = params.get("stack_type", "DeepSky")
 
         # verify mosaic pattern
         if nRA < 1 or nDec < 0:
@@ -2252,6 +3207,12 @@ class Seestar:
         parsed_coord = Util.parse_coordinate(is_j2000, center_RA, center_Dec)
         center_RA = parsed_coord.ra.hour
         center_Dec = parsed_coord.dec.deg
+
+        if not self._at_current_position(params) and self.is_hidden_by_horizon(
+            target_name, parsed_coord
+        ):
+            self._publish_skipped_item("mosaic", target_name)
+            return
 
         response = self.send_message_param_sync({"method": "get_setting"})
         result = response["result"]
@@ -2288,25 +3249,223 @@ class Seestar:
 
         self.is_cur_scheduler_item_working = True
         self.mosaic_thread = threading.Thread(
-            target=lambda: self.mosaic_thread_fn(
-                target_name,
-                center_RA,
-                center_Dec,
-                is_use_LP_filter,
-                panel_time_sec,
-                nRA,
-                nDec,
-                overlap_percent,
-                gain,
-                is_use_autofocus,
-                selected_panels,
-                num_tries,
-                retry_wait_s,
+            target=self._motion.bind(
+                lambda: self.mosaic_thread_fn(
+                    target_name,
+                    center_RA,
+                    center_Dec,
+                    is_use_LP_filter,
+                    panel_time_sec,
+                    nRA,
+                    nDec,
+                    overlap_percent,
+                    gain,
+                    is_use_autofocus,
+                    selected_panels,
+                    num_tries,
+                    retry_wait_s,
+                    stack_type,
+                    check_horizon=not self._at_current_position(params),
+                )
             )
         )
         self.mosaic_thread.name = f"MosaicThread:{self.device_name}"
         self.mosaic_thread.start()
         return
+
+    def start_framed_mosaic_item(self, params: dict[str, Any]) -> None:
+        self.is_cur_scheduler_item_working = False
+
+        if self._item_cancelled():
+            self.logger.info("Run Scheduler is stopping")
+            return
+
+        target_name = params["target_name"]
+        center_RA = params["ra"]
+        center_Dec = params["dec"]
+        is_j2000 = params["is_j2000"]
+        is_use_LP_filter = params["is_use_lp_filter"]
+        panel_time_sec = params["panel_time_sec"]
+        mosaic_scale = params.get("mosaic_scale", 1.0)
+        mosaic_angle = params.get("mosaic_angle", 0.0)
+        gain = params["gain"]
+        is_use_autofocus = params.get("is_use_autofocus", False)
+        num_tries = params.get("num_tries", 1)
+        retry_wait_s = params.get("retry_wait_s", 300)
+        stack_type = params.get("stack_type", "DeepSky")
+
+        if mosaic_scale < 1.0 or mosaic_scale > 4.0:
+            self.logger.info(
+                "Framed mosaic scale is invalid. Moving to next schedule item if any."
+            )
+            return
+        if mosaic_angle < -90 or mosaic_angle > 90:
+            self.logger.info(
+                "Framed mosaic angle is invalid. Moving to next schedule item if any."
+            )
+            return
+
+        if not isinstance(center_RA, str) and center_RA == -1 and center_Dec == -1:
+            center_RA = self.ra
+            center_Dec = self.dec
+            is_j2000 = False
+
+        parsed_coord = Util.parse_coordinate(is_j2000, center_RA, center_Dec)
+        center_RA = parsed_coord.ra.hour
+        center_Dec = parsed_coord.dec.deg
+
+        if not self._at_current_position(params) and self.is_hidden_by_horizon(
+            target_name, parsed_coord
+        ):
+            self._publish_skipped_item("framed_mosaic", target_name)
+            return
+
+        self.logger.info("received framed mosaic parameters:")
+        self.logger.info("  target        : " + target_name)
+        self.logger.info("  RA            : %s", center_RA)
+        self.logger.info("  Dec           : %s", center_Dec)
+        self.logger.info("  scale         : %s", mosaic_scale)
+        self.logger.info("  angle         : %s", mosaic_angle)
+        self.logger.info("  panel time (s): %s", panel_time_sec)
+
+        self.is_cur_scheduler_item_working = True
+        self.framed_mosaic_thread = threading.Thread(
+            target=self._motion.bind(
+                lambda: self.framed_mosaic_thread_fn(
+                    target_name,
+                    center_RA,
+                    center_Dec,
+                    is_use_LP_filter,
+                    panel_time_sec,
+                    mosaic_scale,
+                    mosaic_angle,
+                    gain,
+                    is_use_autofocus,
+                    num_tries,
+                    retry_wait_s,
+                    stack_type,
+                )
+            )
+        )
+        self.framed_mosaic_thread.name = f"FramedMosaicThread:{self.device_name}"
+        self.framed_mosaic_thread.start()
+
+    def framed_mosaic_thread_fn(
+        self,
+        target_name,
+        center_RA,
+        center_Dec,
+        is_use_LP_filter,
+        panel_time_sec,
+        mosaic_scale,
+        mosaic_angle,
+        gain,
+        is_use_autofocus,
+        num_tries,
+        retry_wait_s,
+        stack_type="DeepSky",
+    ):
+        try:
+            total_time_s = panel_time_sec
+            item_state: SchedulerItemState = {
+                "type": "framed_mosaic",
+                "schedule_item_id": self.schedule["current_item_id"],
+                "target_name": target_name,
+                "action": "start",
+                "item_total_time_s": total_time_s,
+                "item_remaining_time_s": total_time_s,
+            }
+            self.update_scheduler_state_obj(item_state)
+
+            self.send_message_param_sync(
+                {
+                    "method": "set_setting",
+                    "params": {"stack_lenhance": is_use_LP_filter},
+                }
+            )
+
+            result = False
+            for try_index in range(num_tries):
+                if self._item_cancelled():
+                    return
+                try_count = try_index + 1
+                self.event_state["scheduler"]["cur_scheduler_item"]["action"] = (
+                    f"attempt #{try_count} slewing to target centered at "
+                    f"{center_RA:.2f}, {center_Dec:.2f}"
+                )
+                self.logger.info(f"Trying to reach target, attempt #{try_count}")
+                result = self.mosaic_goto_inner_worker(
+                    center_RA,
+                    center_Dec,
+                    target_name,
+                    is_use_autofocus,
+                    is_use_LP_filter,
+                    mosaic={
+                        "scale": mosaic_scale,
+                        "angle": mosaic_angle,
+                        "star_map_angle": 0.0,
+                    },
+                )
+                if result:
+                    break
+                if try_count < num_tries:
+                    for i in range(round(retry_wait_s / 5)):
+                        if self._item_cancelled():
+                            self.logger.info(
+                                "Scheduler was requested to stop. Stopping at current framed mosaic."
+                            )
+                            return
+                        waited_time = i * 5
+                        msg = f"waited {waited_time}s of requested {retry_wait_s}s before retry GOTO target."
+                        self.logger.info(msg)
+                        self.event_state["scheduler"]["cur_scheduler_item"][
+                            "action"
+                        ] = msg
+                        time.sleep(5)
+
+            if not result:
+                msg = f"Failed to goto target after {num_tries} tries."
+                self.logger.warning(msg)
+                self.event_state["scheduler"]["cur_scheduler_item"]["action"] = msg
+                return
+
+            self.send_message_param_sync(
+                {
+                    "method": "set_setting",
+                    "params": {
+                        # Kept for older firmware. On 9.x this call only
+                        # estimates hours; the frame itself rides on the goto.
+                        "mosaic": {"scale": mosaic_scale, "angle": mosaic_angle}
+                    },
+                }
+            )
+            try:
+                msg = f"stacking the framed mosaic for {panel_time_sec} seconds"
+                self.logger.info(msg)
+                self.event_state["scheduler"]["cur_scheduler_item"]["action"] = msg
+
+                self.set_target_name(target_name)
+
+                if not self._capture_panel(
+                    {"gain": gain, "restart": True, "stack_type": stack_type},
+                    total_time_s,
+                    total_time_s,
+                ):
+                    return
+                msg = "Framed mosaic stacking operation finished " + target_name
+                self.logger.info(msg)
+                self.event_state["scheduler"]["cur_scheduler_item"]["action"] = msg
+            finally:
+                self.send_message_param_sync(
+                    {
+                        "method": "set_setting",
+                        "params": {"mosaic": {"scale": 1.0, "angle": 0.0}},
+                    }
+                )
+
+            self.event_state["scheduler"]["cur_scheduler_item"]["action"] = "complete"
+        finally:
+            self.is_cur_scheduler_item_working = False
 
     def get_schedule(self, params):
         if "schedule_id" in params:
@@ -2316,20 +3475,16 @@ class Seestar:
         return self.schedule
 
     def create_schedule(self, params):
-        if self.schedule["state"] == "working":
-            return "scheduler is still active"
-        if self.schedule["state"] == "stopping":
+        with self._admission_lock:
+            if (
+                self.schedule["state"] not in ("stopped", "complete")
+                or self._scheduler_thread_alive()
+            ):
+                return "scheduler is still active"
+            self.schedule["schedule_id"] = params.get("schedule_id", str(uuid.uuid4()))
             self.schedule["state"] = "stopped"
-
-        if "schedule_id" in params:
-            schedule_id = params["schedule_id"]
-        else:
-            schedule_id = str(uuid.uuid4())
-
-        self.schedule["schedule_id"] = schedule_id
-        self.schedule["state"] = "stopped"
-        self.schedule["list"].clear()
-        return self.schedule
+            self.schedule["list"].clear()
+            return self.schedule
 
     def construct_schedule_item(self, params):
         item = params.copy()
@@ -2346,8 +3501,27 @@ class Seestar:
                     mosaic_params["is_j2000"] = False
                 mosaic_params["ra"] = round(mosaic_params["ra"], 4)
                 mosaic_params["dec"] = round(mosaic_params["dec"], 4)
+        self._normalize_mosaic_time(item)
         item["schedule_item_id"] = str(uuid.uuid4())
         return item
+
+    def _normalize_mosaic_time(self, item):
+        # Legacy device schedules store per-panel seconds under session_time_sec.
+        # Only the CLI and CSV input use a total time that needs dividing.
+        if item.get("action") not in ("start_mosaic", "start_framed_mosaic"):
+            return
+        params = item.get("params")
+        if (
+            isinstance(params, dict)
+            and "panel_time_sec" not in params
+            and "session_time_sec" in params
+        ):
+            self.logger.warning(
+                "%s item has session_time_sec but no panel_time_sec; "
+                "using it as panel_time_sec. Send panel_time_sec instead.",
+                item["action"],
+            )
+            params["panel_time_sec"] = params["session_time_sec"]
 
     def add_schedule_item(self, params) -> Schedule:
         new_item = self.construct_schedule_item(params)
@@ -2357,7 +3531,7 @@ class Seestar:
     def replace_schedule_item(self, params):
         targeted_item_id = params["item_id"]
         index = 0
-        if self.schedule["state"] == "working":
+        if self.schedule["state"] in ("starting", "working", "stopping"):
             active_schedule_item_id = self.schedule["current_item_id"]
             reached_cur_item = False
             while index < len(self.schedule["list"]) and not reached_cur_item:
@@ -2371,6 +3545,7 @@ class Seestar:
                     return self.schedule
                 if item_id == active_schedule_item_id:
                     reached_cur_item = True
+                index += 1
 
         while index < len(self.schedule["list"]):
             item = self.schedule["list"][index]
@@ -2387,7 +3562,7 @@ class Seestar:
         if not targeted_item_id:
             return self.add_schedule_item(params)
         index = 0
-        if self.schedule["state"] == "working":
+        if self.schedule["state"] in ("starting", "working", "stopping"):
             active_schedule_item_id = self.schedule["current_item_id"]
             reached_cur_item = False
             while index < len(self.schedule["list"]) and not reached_cur_item:
@@ -2415,7 +3590,7 @@ class Seestar:
     def remove_schedule_item(self, params):
         targeted_item_id = params["schedule_item_id"]
         index = 0
-        if self.schedule["state"] == "working":
+        if self.schedule["state"] in ("starting", "working", "stopping"):
             active_schedule_item_id = self.schedule["current_item_id"]
             reached_cur_item = False
             while index < len(self.schedule["list"]) and not reached_cur_item:
@@ -2455,51 +3630,48 @@ class Seestar:
         filepath = params["filepath"]
         is_retain_state = params["is_retain_state"]
         with open(filepath, "r") as f:
-            self.schedule = json.load(f)
-        self.schedule["list"] = collections.deque(self.schedule["list"])
+            schedule = json.load(f)
+        schedule["list"] = collections.deque(schedule["list"])
 
         # ensure all required fields are present and set to default values
-        self.schedule["version"] = "1.0"
-        self.schedule["Event"] = "Scheduler"
-        self.schedule["state"] = "stopped"
-        self.schedule["is_stacking_paused"] = False
-        self.schedule["is_stacking"] = False
-        self.schedule["is_skip_requested"] = False
-        self.schedule["current_item_id"] = ""
-        self.schedule["item_number"] = 9999
+        schedule["version"] = "1.0"
+        schedule["Event"] = "Scheduler"
+        schedule["state"] = "stopped"
+        schedule["is_stacking_paused"] = False
+        schedule["is_stacking"] = False
+        schedule["is_skip_requested"] = False
+        schedule["current_item_id"] = ""
+        schedule["item_number"] = 9999
 
         if not is_retain_state:
-            self.schedule["schedule_id"] = str(uuid.uuid4())
-            for item in self.schedule["list"]:
+            schedule["schedule_id"] = str(uuid.uuid4())
+        for item in schedule["list"]:
+            self._normalize_mosaic_time(item)
+            if not is_retain_state:
                 item["schedule_item_id"] = str(uuid.uuid4())
-            self.schedule["state"] = "stopped"
-        return self.schedule
+        # Loading a file can take time. Do not overwrite a run that started
+        # during the read or whose worker has yet to publish its state.
+        with self._admission_lock:
+            if (
+                self.schedule["state"] not in ("stopped", "complete")
+                or self._scheduler_thread_alive()
+            ):
+                return self.json_result(
+                    "import_schedule",
+                    -1,
+                    "An existing scheduler is active. Returned with no action.",
+                )
+            self.schedule = schedule
+            return self.schedule
 
-    # shortcut to start a new scheduler with only a mosaic request
     def start_mosaic(self, params):
-        if self.schedule["state"] != "stopped" and self.schedule["state"] != "complete":
-            return self.json_result(
-                "start_mosaic",
-                -1,
-                "An existing scheduler is active. Returned with no action.",
-            )
-        self.create_schedule(params)
-        schedule_item = {"action": "start_mosaic", "params": params}
-        self.add_schedule_item(schedule_item)
-        return self.start_scheduler(params)
+        return self._start_schedule(params, "start_mosaic")
 
-    # shortcut to start a new scheduler with only a spectra request
     def start_spectra(self, params):
-        if self.schedule["state"] != "stopped" and self.schedule["state"] != "complete":
-            return self.json_result(
-                "start_spectra",
-                -1,
-                "An existing scheduler is active. Returned with no action.",
-            )
-        self.create_schedule(params)
-        schedule_item = {"action": "start_spectra", "params": params}
-        self.add_schedule_item(schedule_item)
-        return self.start_scheduler(params)
+        return self._start_schedule(params, "start_spectra")
+
+    def start_framed_mosaic(self, params):
+        return self._start_schedule(params, "start_framed_mosaic")
 
     def json_result(self, command_name, code, result):
         if code != 0:
@@ -2544,48 +3716,108 @@ class Seestar:
         }
         return
 
-    def start_scheduler(self, params):
-        if (
-            "schedule_id" in params
-            and params["schedule_id"] != self.schedule["schedule_id"]
-        ):
-            return self.json_result(
-                "start_scheduler",
-                0,
-                f"Schedule with id {params['schedule_id']} did not match this device's schedule. Returned with no action.",
-            )
-        if not self.is_client_master():
-            return self.json_result(
-                "start_scheduler",
-                -1,
-                "This device cannot be controlled. Grab the control first.",
-            )
-        if self.schedule["state"] != "stopped" and self.schedule["state"] != "complete":
-            return self.json_result(
-                "start_scheduler",
-                -1,
-                "An existing scheduler is active. Returned with no action.",
-            )
+    def _scheduler_thread_alive(self):
+        return self.scheduler_thread is not None and self.scheduler_thread.is_alive()
 
-        if self.scheduler_thread is not None and self.scheduler_thread.is_alive():
-            return self.json_result(
-                "start_scheduler",
-                -1,
-                "Scheduler thread is still winding down. Please wait a moment and try again.",
-            )
-
-        if "start_item" in params:
-            self.schedule["item_number"] = params["start_item"]
-        else:
-            self.schedule["item_number"] = 1
-
-        self.scheduler_thread = threading.Thread(
-            target=lambda: self.scheduler_thread_fn(), daemon=True
+    def _scheduler_winding_down_result(self):
+        return self.json_result(
+            "start_scheduler",
+            -1,
+            "Scheduler thread is still winding down. Please wait a moment and try again.",
         )
-        self.scheduler_thread.name = f"SchedulerThread:{self.device_name}"
-        self.scheduler_thread.start()
 
-        return self.schedule
+    def start_scheduler(self, params):
+        return self._start_schedule(params)
+
+    def _start_schedule(self, params, capture_action=None):
+        with self._admission_lock:
+            if (
+                capture_action is None
+                and "schedule_id" in params
+                and params["schedule_id"] != self.schedule["schedule_id"]
+            ):
+                return self.json_result(
+                    "start_scheduler",
+                    0,
+                    f"Schedule with id {params['schedule_id']} did not match this device's schedule. Returned with no action.",
+                )
+            if not self.is_client_master():
+                return self.json_result(
+                    "start_scheduler",
+                    -1,
+                    "This device cannot be controlled. Grab the control first.",
+                )
+            if self.schedule["state"] not in ("stopped", "complete"):
+                return self.json_result(
+                    capture_action or "start_scheduler",
+                    -1,
+                    "An existing scheduler is active. Returned with no action.",
+                )
+            if self._scheduler_thread_alive():
+                return self._scheduler_winding_down_result()
+
+            # Build a shortcut's replacement off to the side. Preserve the
+            # previous queue on invalid input or failure to launch a thread.
+            schedule = self.schedule.copy()
+            if capture_action:
+                try:
+                    item = self.construct_schedule_item(
+                        {"action": capture_action, "params": copy.deepcopy(params)}
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    return self.json_result(
+                        capture_action, -1, f"Invalid capture: {exc}"
+                    )
+                schedule["schedule_id"] = params.get("schedule_id", str(uuid.uuid4()))
+                schedule["list"] = collections.deque([item])
+
+            return self._launch_scheduler(
+                schedule,
+                1 if capture_action else params.get("start_item", 1),
+                self.scheduler_thread_fn,
+            )
+
+    def _launch_scheduler(self, schedule, item_number, target):
+        """Publish a cancellable run under _admission_lock before dispatch."""
+        schedule.update(
+            state="starting",
+            item_number=item_number,
+            current_item_id="",
+            is_skip_requested=False,
+            is_stacking=False,
+            is_stacking_paused=False,
+        )
+        cancelled = threading.Event()
+        worker = threading.Thread(
+            target=self._motion.bind(lambda: self._run_schedule(cancelled, target))
+        )
+        worker.daemon = True
+        worker.name = f"SchedulerThread:{self.device_name}"
+        previous = self.schedule
+        self.schedule = schedule
+        self._scheduler_cancelled = cancelled
+        self.scheduler_thread = worker
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            cancelled.set()
+            self.schedule = previous
+            self.scheduler_thread = None
+            return self.json_result("start_scheduler", -1, str(exc))
+        return schedule
+
+    def _run_schedule(self, cancelled, target):
+        with self._admission_lock:
+            if cancelled.is_set() or cancelled is not self._scheduler_cancelled:
+                return
+            self.schedule["state"] = "working"
+        try:
+            target()
+        except Exception as exc:
+            self.logger.error("Scheduler failed: %s", exc, exc_info=True)
+            with self._admission_lock:
+                self.schedule.update(state="stopped", current_item_id="", item_number=0)
+                self.is_cur_scheduler_item_working = False
 
     # scheduler state example: {"state":"working", "schedule_id":"abcdefg",
     #       "result":0, "error":"dummy error",
@@ -2602,9 +3834,8 @@ class Seestar:
             f"start run scheduler with seestar_alp version {Version.app_version}"
         )
 
-        self.schedule["state"] = "working"
-        self.schedule["is_stacking"] = False
-        self.schedule["is_stacking_paused"] = False
+        if self._scheduler_cancelled.is_set():
+            return
         issue_shutdown = False
         self.play_sound(80)
         self.logger.info(
@@ -2623,6 +3854,11 @@ class Seestar:
             action = cur_schedule_item["action"]
             if action == "start_mosaic":
                 self.start_mosaic_item(cur_schedule_item["params"])
+                while self.is_cur_scheduler_item_working:
+                    update_time()
+                    time.sleep(2)
+            elif action == "start_framed_mosaic":
+                self.start_framed_mosaic_item(cur_schedule_item["params"])
                 while self.is_cur_scheduler_item_working:
                     update_time()
                     time.sleep(2)
@@ -2678,8 +3914,9 @@ class Seestar:
                         self.logger.info("requested to skip. Stopping wait_for.")
                         break
                     update_time()
-                    time.sleep(5)
-                    sleep_count += 5
+                    interval = min(5, sleep_time - sleep_count)
+                    time.sleep(interval)
+                    sleep_count += interval
                     self.event_state["scheduler"]["cur_scheduler_item"][
                         "remaining s"
                     ] = sleep_time - sleep_count
@@ -2720,19 +3957,16 @@ class Seestar:
                 # self.start_up_thread_fn(cur_schedule_item['params'])
                 startup_thread = threading.Thread(
                     name=f"start-up-thread:{self.device_name}",
-                    target=lambda: self.start_up_thread_fn(
-                        cur_schedule_item["params"], True
+                    target=self._motion.bind(
+                        lambda: self.start_up_thread_fn(
+                            cur_schedule_item["params"], True
+                        )
                     ),
                 )
                 startup_thread.start()
                 time.sleep(2)
                 while startup_thread.is_alive():
                     update_time()
-                    if self.schedule["state"] != "working":
-                        self.logger.info(
-                            "Scheduler stopped while start_up_sequence was running; exiting startup wait."
-                        )
-                        break
                     time.sleep(2)
             elif action == "action_set_dew_heater":
                 self.logger.info(
@@ -2762,76 +3996,119 @@ class Seestar:
             index += 1
             self.schedule["is_skip_requested"] = False
 
-        if self.schedule["state"] != "stopped":
-            self.schedule["state"] = "complete"
-        self.schedule["current_item_id"] = ""
-        self.schedule["item_number"] = 0
+        with self._admission_lock:
+            if self.schedule["state"] == "working":
+                self.schedule["state"] = "complete"
+            self.schedule["current_item_id"] = ""
+            self.schedule["item_number"] = 0
+            if self._scheduler_cancelled.is_set():
+                return
         self.logger.info("Scheduler finished.")
         self.play_sound(82)
         if issue_shutdown:
             time.sleep(20)
             self.send_message_param_sync({"method": "pi_shutdown"})
 
-    def stop_scheduler(self, params={}):
-        if (
-            "schedule_id" in params
-            and self.schedule["schedule_id"] != params["schedule_id"]
-        ):
-            return self.json_result(
-                "stop_scheduler",
-                0,
-                f"Schedule with id {params['schedule_id']} did not match this device's schedule. Returned with no action.",
-            )
+    def cancel_scheduler(self):
+        """Emergency local cancellation. The watchdog owns the motor stop."""
+        with self._admission_lock:
+            self._scheduler_cancelled.set()
+            if self.schedule["state"] in ("starting", "working", "stopping"):
+                self.schedule.update(state="stopped", item_number=0, current_item_id="")
+            if self.is_goto():
+                event = self._goto.event if self._goto else "AutoGoto"
+                self.mark_op_state(event, "cancel")
 
-        if self.schedule["state"] == "working":
+    def stop_scheduler(self, params=None):
+        with self._admission_lock:
+            if (
+                params
+                and params.get("schedule_id", self.schedule["schedule_id"])
+                != self.schedule["schedule_id"]
+            ):
+                return self.json_result(
+                    "stop_scheduler",
+                    0,
+                    f"Schedule with id {params['schedule_id']} did not match this device's schedule. Returned with no action.",
+                )
+            state = self.schedule["state"]
+            if state not in ("starting", "working"):
+                code, message = {
+                    "complete": (-4, "Scheduler has already completed."),
+                    "stopped": (-3, "Scheduler is not running."),
+                }.get(state, (-5, f"Cannot stop scheduler in state {state}."))
+                return self.json_result("stop_scheduler", code, message)
+
+            self._scheduler_cancelled.set()
+            if state == "starting":
+                self._motion.preempt()
+                self.schedule.update(state="stopped", item_number=0)
+                return self.json_result(
+                    "stop_scheduler", 0, "Scheduler stopped successfully."
+                )
             self.schedule["state"] = "stopping"
+            # A timed exposure owns its stop, including one started while
+            # the stack RPC is still in flight.
+            stop_stack = self._exposure is None and self.schedule["is_stacking"]
+        try:
             self.stop_slew()
-            self.stop_stack()
+            if stop_stack:
+                self.stop_stack()
             self.play_sound(83)
-            self.schedule["state"] = "stopped"
-            self.schedule["is_stacking"] = False
-            return self.json_result(
-                "stop_scheduler", 0, "Scheduler stopped successfully."
-            )
+        finally:
+            with self._admission_lock:
+                self.schedule["state"] = "stopped"
+                if stop_stack:
+                    self.schedule["is_stacking"] = False
+        return self.json_result("stop_scheduler", 0, "Scheduler stopped successfully.")
 
-        elif self.schedule["state"] == "complete":
-            return self.json_result(
-                "stop_scheduler", -4, "scheduler has already in complete state"
-            )
-        elif self.schedule["state"] == "stopped":
-            return self.json_result(
-                "stop_scheduler", -3, "Scheduler is not running while trying to stop!"
-            )
-        else:
-            return self.json_result(
-                "stop_scheduler",
-                -5,
-                f"scheduler is in unaccounted for state: {self.schedule['state']}",
-            )
+    def _record_event(self, name, data):
+        with self.event_state_lock:
+            self.event_state[name] = data
+            command = self._goto
+            if (
+                command
+                and command.event == name
+                and command.terminal is None
+                and data.get("state") in ("complete", "fail", "cancel", "stopped")
+            ):
+                command.terminal = data["state"]
 
     def mark_op_state(self, in_op_name, state="stopped"):
-        self.event_state[in_op_name] = {"state": state}
+        self._record_event(in_op_name, {"Event": in_op_name, "state": state})
 
-    def wait_end_op(self, in_op_name):
-        self.logger.info(f"Waiting for {in_op_name} to finish.")
+    def wait_end_op(self, in_op_name, timeout_s=600):
+        """Observe an operation already started by its caller, never restart it."""
+        self.logger.info("Waiting for %s to finish.", in_op_name)
+        deadline = time.monotonic() + timeout_s
+        command = None
         if in_op_name == "goto_target":
-            self.mark_goto_status_as_start()
-            while self.is_goto():
-                time.sleep(1)
-            result = self.is_goto_completed_ok()
-        else:
-            # self.event_state[in_op_name] = {"state":"stopped"}
-            # "cancel" is treated as a terminal failure state — firmware can send this when
-            # an operation is pre-empted or the device is not in the right mode (e.g. 7.06+).
-            terminal_states = {"complete", "fail", "cancel"}
-            while in_op_name not in self.event_state or (
-                self.event_state[in_op_name]["state"] not in terminal_states
-            ):
-                time.sleep(1)
-            result = self.event_state[in_op_name]["state"] == "complete"
-
-        self.logger.info(f"Finished waiting for {in_op_name}. Result: {result}")
-        return result
+            # Mosaic and spectra workers issue and wait on the same thread.
+            # A new request may have replaced the public state in between.
+            command = getattr(self._goto_waiter, "command", self._goto)
+        while True:
+            if command:
+                with self._admission_lock:
+                    if command.terminal:
+                        return command.terminal == "complete"
+                    if self._goto is not command or command.cancelled:
+                        return False
+                    state = self.event_state.get(command.event, {}).get("state")
+            elif in_op_name == "goto_target":
+                if not self.is_goto():
+                    return self.is_goto_completed_ok()
+                state = "working"
+            else:
+                state = self.event_state.get(in_op_name, {}).get("state")
+            if state in ("complete", "fail", "cancel", "stopped"):
+                return state == "complete"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.logger.warning("Timed out waiting for %s.", in_op_name)
+                if command:
+                    self._reconcile_goto(command)
+                return False
+            time.sleep(min(1.0, remaining))
 
     # def sleep_with_heartbeat(self, in_sleep_time):
     #     stacking_timer = 0
@@ -2910,20 +4187,6 @@ class Seestar:
         else:
             self.is_watch_events = True
 
-            # Start the receive thread before the first reconnect so that the
-            # firmware-7.18+ PEM auth handshake (issued inside reconnect()) can
-            # actually observe the device's replies — response_dict is populated
-            # only by this thread. get_socket_msg() handles self.s is None by
-            # sleeping, so starting early is safe.
-            try:
-                self.get_msg_thread = threading.Thread(
-                    target=self.receive_message_thread_fn, daemon=True
-                )
-                self.get_msg_thread.name = f"IncomingMsgThread:{self.device_name}"
-                self.get_msg_thread.start()
-            except Exception:
-                pass
-
             for i in range(3, 0, -1):
                 if self.reconnect():
                     self.logger.info(f"{self.device_name} Connected")
@@ -2939,6 +4202,14 @@ class Seestar:
                 )
 
             try:
+                # Start up heartbeat and receive threads
+
+                self.get_msg_thread = threading.Thread(
+                    target=self.receive_message_thread_fn, daemon=True
+                )
+                self.get_msg_thread.name = f"IncomingMsgThread:{self.device_name}"
+                self.get_msg_thread.start()
+
                 self.heartbeat_msg_thread = threading.Thread(
                     target=self.heartbeat_message_thread_fn, daemon=True
                 )
@@ -2966,19 +4237,22 @@ class Seestar:
                 self.guest_mode_init()
                 self.event_callbacks_init(initial_state["result"])
 
-            except Exception:
+            except Exception as ex:
                 # todo : Disconnect socket and set is_watch_events false
-                # print(f"XXXX Exception {ex}")
-                pass
+                self.logger.error(
+                    f"{self.device_name}: error during watch-thread startup sequence: {ex}"
+                )
 
     def end_watch_thread(self):
-        # I think it should be is_watch_events instead of is_connected...
-        if self.is_connected:
+        # Guard on is_watch_events, not is_connected: when startup comes up in
+        # offline mode the receive/heartbeat threads are still running with
+        # is_connected == False, and we must still be able to tear them down.
+        if self.is_watch_events:
             self.logger.info("End watch thread!")
             self.is_watch_events = False
             self.get_msg_thread.join(timeout=7)
             self.heartbeat_msg_thread.join(timeout=7)
-            self.s.close()
+            self.disconnect()
             self.is_connected = False
 
     def get_events(self):
@@ -3030,7 +4304,7 @@ class Seestar:
                             + b"\n\n"
                         )
 
-                print(f"Event: {event_name}: {event}")
+                self.logger.debug(f"Event: {event_name}: {event}")
 
                 yield frame
             except GeneratorExit:
