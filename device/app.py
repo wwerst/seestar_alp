@@ -262,6 +262,9 @@ class DeviceMain:
                 4700,
                 dev["device_num"],
             )
+            # Refuse nonzero motor writes in the service startup/shutdown
+            # window, including raw RPCs before the first watchdog reading.
+            controller._motion.require_monitor = True
             # Don't start the imaging or log collector if this is a simulator
             simulator = dev.get("simulator", False)
             if not simulator:

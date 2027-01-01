@@ -222,21 +222,18 @@ def test_altaz_reader_senses_from_encoder(monkeypatch):
     """The monitor's reader must come from scope_get_horiz_coord (raw
     encoder), not firmware RA/Dec — RA/Dec reads (0,0) until the first
     plate-solve, leaving the monitor blind during daytime work."""
-    import device.alpaca_client as ac
     from device import live_tracker_service as svc
 
-    calls: list[str] = []
+    calls = []
 
-    class _FakeCli:
-        def __init__(self, *a, **kw):
-            pass
+    class FakeDevice:
+        is_connected = True
 
-        def method_sync(self, method, params=None):
-            calls.append(method)
-            assert method == "scope_get_horiz_coord"
-            return {"result": [45.0, 100.0]}  # firmware order: [alt, az]
+        def send_message_param_sync(self, message):
+            calls.append(message["method"])
+            return {"result": [45.0, 100.0]}
 
-    monkeypatch.setattr(ac, "AlpacaClient", _FakeCli)
-    reader = svc._make_altaz_reader()
+    monkeypatch.setattr(svc, "_device", lambda tid: {2: FakeDevice()}[tid])
+    reader = svc._make_altaz_reader(2)
     assert reader() == (100.0, 45.0)
     assert calls == ["scope_get_horiz_coord"]

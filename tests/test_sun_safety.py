@@ -503,24 +503,22 @@ def test_monitor_trips_and_calls_abort_then_jog_then_releases():
             abort_active=lambda: aborts.append(1),
             lat_deg=33.96,
             lon_deg=-118.46,
-            jog_duration_s=0,  # make the post-jog sleep fast
+            jog_duration_s=6,
         )
         jog.bind(m)
         # Drive one tick in-line; don't bother with the thread loop.
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     finally:
         ss.compute_sun_altaz = real
 
     assert len(aborts) == 1, "abort_active should be called exactly once"
-    # One jog before abort_active, and the same jog re-issued once after it.
-    assert len(jog.calls) == 2, "jog_command: once, then re-issued after abort"
-    assert jog.calls[1] == jog.calls[0]
+    assert len(jog.calls) == 1, "a safe re-read must prevent a second jog"
     speed, angle, dur = jog.calls[0]
     assert speed == 1440
-    assert dur == 0
+    assert dur == 6
     assert 0 <= angle < 360
-    # Lockout should have been set during both jog calls.
-    assert jog.was_locked_during_call == [True, True]
+    assert jog.was_locked_during_call == [True]
     # After _trigger_emergency returns, lockout should be cleared.
     assert m.is_locked_out() is False
     trip = m.last_trip()
@@ -542,8 +540,9 @@ def test_monitor_skips_when_sun_below_threshold():
             jog_command=jog,
             lat_deg=33.96,
             lon_deg=-118.46,
-            jog_duration_s=0,
+            jog_duration_s=6,
         )
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     finally:
         ss.compute_sun_altaz = real
@@ -564,8 +563,9 @@ def test_monitor_does_not_trip_when_altaz_reader_returns_none():
             jog_command=jog,
             lat_deg=33.96,
             lon_deg=-118.46,
-            jog_duration_s=0,
+            jog_duration_s=6,
         )
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     finally:
         ss.compute_sun_altaz = real
@@ -585,9 +585,10 @@ def test_monitor_skip_when_disabled():
             jog_command=jog,
             lat_deg=33.96,
             lon_deg=-118.46,
-            jog_duration_s=0,
+            jog_duration_s=6,
             enabled=False,
         )
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     finally:
         ss.compute_sun_altaz = real
@@ -605,8 +606,9 @@ def test_monitor_dismiss_hides_last_trip():
             jog_command=_FakeJog(),
             lat_deg=33.96,
             lon_deg=-118.46,
-            jog_duration_s=0,
+            jog_duration_s=6,
         )
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     finally:
         ss.compute_sun_altaz = real
@@ -761,9 +763,10 @@ def test_monitor_warns_and_skips_when_location_unset(caplog):
         jog_command=jog,
         lat_deg=0.0,
         lon_deg=0.0,
-        jog_duration_s=0,
+        jog_duration_s=6,
     )
     with caplog.at_level(logging.ERROR, logger="device.sun_safety"):
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     assert jog.calls == [], "blind monitor must not jog on an untrusted site"
     assert m.last_trip() is None
@@ -825,8 +828,9 @@ def test_monitor_trips_for_uncalibrated_scope_via_encoder():
             jog_command=jog,
             lat_deg=33.96,
             lon_deg=-118.46,
-            jog_duration_s=0,
+            jog_duration_s=6,
         )
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     finally:
         ss.compute_sun_altaz = real
@@ -865,22 +869,16 @@ def test_trip_jogs_before_aborting():
             abort_active=_abort,
             lat_deg=33.96,
             lon_deg=-118.46,
-            jog_duration_s=0,
+            jog_duration_s=6,
         )
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     finally:
         ss.compute_sun_altaz = real
-    assert order == ["jog", "abort", "jog"], (
-        "mount must jog out of the cone before slow abort_active teardown, "
-        "then re-issue the jog once the sessions are gone"
-    )
+    assert order == ["jog", "abort"]
 
 
-def test_trip_reissued_jog_is_last_command_after_abort():
-    """Check-then-act race: a session command that passed its lockout check
-    just before the trip can reach the firmware after the first jog and
-    supersede it. abort_active joins those sessions, so the monitor re-issues
-    the same jog once afterwards; the jog must be the last command sent."""
+def test_trip_does_not_replay_after_abort_when_resense_is_safe():
     from device import sun_safety as ss
 
     sun_pos = (180.0, 30.0)
@@ -906,13 +904,13 @@ def test_trip_reissued_jog_is_last_command_after_abort():
             abort_active=_abort,
             lat_deg=33.96,
             lon_deg=-118.46,
-            jog_duration_s=0,
+            jog_duration_s=6,
         )
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     finally:
         ss.compute_sun_altaz = real
-    assert [c[0] for c in sent] == ["jog", "late_controller_move", "jog"]
-    assert sent[-1] == sent[0], "the re-issued jog is the same jog"
+    assert [c[0] for c in sent] == ["jog", "late_controller_move"]
     assert m.is_locked_out() is False
 
 
@@ -935,8 +933,9 @@ def test_trip_without_abort_callback_jogs_once():
             jog_command=jog,
             lat_deg=33.96,
             lon_deg=-118.46,
-            jog_duration_s=0,
+            jog_duration_s=6,
         )
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     finally:
         ss.compute_sun_altaz = real
@@ -991,14 +990,15 @@ def test_monitor_rejogs_when_teardown_truncates_jog():
             abort_active=lambda: None,
             lat_deg=33.96,
             lon_deg=-118.46,
-            jog_duration_s=0,
+            jog_duration_s=6,
         )
         jog.bind(m)
+        m._stop_evt.wait = lambda *a, **kw: False
         m._tick()
     finally:
         ss.compute_sun_altaz = real
 
-    # Attempt 1: jog + post-abort re-issue; attempt 2: re-sensed re-jog.
+    # Each new attempt requires a fresh observation.
     assert len(jog.calls) == 3, "truncated jog must be re-jogged after re-sense"
     assert m.is_locked_out() is False
     assert m.is_jog_in_progress() is False
@@ -1023,7 +1023,7 @@ def test_sun_safety_jog_in_progress_helper():
     try:
         assert ss.sun_safety_jog_in_progress() is False
         with m._lock:
-            m._jog_until_ts = _time.time() + 5.0
+            m._jog_until_ts = _time.monotonic() + 5.0
         assert ss.sun_safety_jog_in_progress() is True
     finally:
         ss.set_sun_monitor(prev)
@@ -1047,7 +1047,7 @@ def test_jog_in_progress_is_scoped_to_the_jogged_telescope():
     ss.set_sun_monitor(m)
     try:
         with m._lock:
-            m._jog_until_ts = _time.time() + 5.0
+            m._jog_until_ts = _time.monotonic() + 5.0
         assert ss.sun_safety_jog_in_progress(1) is True
         assert ss.sun_safety_jog_in_progress(2) is False, (
             "stop on a different mount must not be suppressed"
@@ -1074,7 +1074,7 @@ def test_jog_in_progress_unknown_jog_scope_matches_all():
     ss.set_sun_monitor(m)
     try:
         with m._lock:
-            m._jog_until_ts = _time.time() + 5.0
+            m._jog_until_ts = _time.monotonic() + 5.0
         assert ss.sun_safety_jog_in_progress(7) is True
     finally:
         ss.set_sun_monitor(prev)

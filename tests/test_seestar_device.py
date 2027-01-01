@@ -31,12 +31,8 @@ class DummyLogger:
 
 @pytest.fixture(autouse=True)
 def _pin_site_unset(monkeypatch):
-    """Pin the observer site to the unset 0/0 pair for every test here.
-
-    With no start-up frame and no configured site, the goto sun pre-flight
-    falls through, so tests that run a real goto never depend on where the
-    real sun is. Sun pre-flight tests set the frame or site explicitly.
-    """
+    """Keep an unset site explicit, independent of operator configuration."""
+    monkeypatch.setattr(Config, "sun_avoidance_enabled", True)
     monkeypatch.setattr(Config, "init_lat", 0, raising=False)
     monkeypatch.setattr(Config, "init_long", 0, raising=False)
 
@@ -215,6 +211,7 @@ def test_wire_payload_for_scope_goto_and_pi_set_time_on_firmware_2846(
     dict shape this branch adopted defensively still produces clean wire
     bytes with no leaked "verify" key.
     """
+    monkeypatch.setattr(Config, "sun_avoidance_enabled", False)
     seestar.firmware_ver_int = 2846
     old_setting = Config.verify_injection
     sent = []
@@ -384,6 +381,7 @@ def test_slew_to_ra_dec_refuses_inside_sun_cone(monkeypatch, seestar):
     from device import sun_safety as ss
 
     # Have the method's altaz conversion return a concrete (alt, az).
+    monkeypatch.setattr(Config, "init_lat", 33)
     seestar.site_altaz_frame = _STARTUP_FRAME
     seestar.get_altaz_from_eq = lambda *_a, **_kw: [33.0, 180.0]
     # Force is_sun_safe to refuse.
@@ -404,13 +402,10 @@ def test_slew_to_ra_dec_refuses_inside_sun_cone(monkeypatch, seestar):
     assert sent == [], "scope_goto must not be sent when sun-safety refuses"
 
 
-def test_slew_to_ra_dec_proceeds_when_altaz_conversion_unavailable(
-    monkeypatch, seestar
-):
-    """If get_altaz_from_eq returns the 9999.9 sentinel (frame not set
-    up yet), the pre-flight check falls through and the slew still
-    goes out — the SunSafetyMonitor is the runtime backstop."""
+def test_slew_to_ra_dec_refuses_when_altaz_conversion_unavailable(monkeypatch, seestar):
+    monkeypatch.setattr(Config, "init_lat", 33)
     # Sentinel return from get_altaz_from_eq.
+    monkeypatch.setattr(Config, "init_lat", 33)
     seestar.site_altaz_frame = _STARTUP_FRAME
     seestar.get_altaz_from_eq = lambda *_a, **_kw: [9999.9, 9999.9]
     seestar.mark_op_state = lambda *_a, **_kw: None
@@ -422,12 +417,11 @@ def test_slew_to_ra_dec_proceeds_when_altaz_conversion_unavailable(
     )
 
     ok = seestar._slew_to_ra_dec([5.0, 30.0])
-    assert ok is True
-    assert len(sent) == 1
-    assert sent[0]["method"] == "scope_goto"
+    assert ok is False
+    assert not sent
 
 
-def test_slew_to_ra_dec_refuses_when_altaz_conversion_raises(seestar):
+def test_slew_to_ra_dec_refuses_when_altaz_conversion_raises(monkeypatch, seestar):
     """Fail-safe: an exception in get_altaz_from_eq (e.g. astropy
     transform raised, a bad coordinate object) must refuse the slew,
     not fall through. The sentinel-based fall-through path is the
@@ -436,6 +430,7 @@ def test_slew_to_ra_dec_refuses_when_altaz_conversion_raises(seestar):
     def _boom(*_a, **_kw):
         raise RuntimeError("astropy transform exploded")
 
+    monkeypatch.setattr(Config, "init_lat", 33)
     seestar.site_altaz_frame = _STARTUP_FRAME
     seestar.get_altaz_from_eq = _boom
     seestar.mark_op_state = lambda *_a, **_kw: None
@@ -456,6 +451,7 @@ def test_slew_to_ra_dec_refuses_when_is_sun_safe_raises(monkeypatch, seestar):
     a bad config) must refuse the slew, not fall through."""
     from device import sun_safety as ss
 
+    monkeypatch.setattr(Config, "init_lat", 33)
     seestar.site_altaz_frame = _STARTUP_FRAME
     seestar.get_altaz_from_eq = lambda *_a, **_kw: [33.0, 180.0]
 
@@ -485,6 +481,8 @@ def test_goto_target_returns_false_if_already_in_goto(seestar):
 
 
 def test_goto_target_sends_expected_request(monkeypatch, seestar):
+    monkeypatch.setattr(Config, "sun_avoidance_enabled", False)
+
     class FakeCoord:
         ra = SimpleNamespace(hour=1.5)
         dec = SimpleNamespace(deg=22.25)
@@ -519,6 +517,7 @@ def _goto_target_sun_preflight(monkeypatch, seestar):
         ra = SimpleNamespace(hour=5.0)
         dec = SimpleNamespace(deg=30.0)
 
+    monkeypatch.setattr(Config, "init_lat", 33)
     seestar.site_altaz_frame = _STARTUP_FRAME
     sent = []
     seestar.send_message_param_sync = lambda payload: (
@@ -578,7 +577,9 @@ def test_goto_target_refuses_when_is_sun_safe_raises(monkeypatch, seestar):
     assert sent == []
 
 
-def test_goto_target_proceeds_when_sun_safe_or_frame_not_ready(monkeypatch, seestar):
+def test_goto_target_proceeds_when_safe_and_refuses_unavailable_frame(
+    monkeypatch, seestar
+):
     from device import sun_safety as ss
 
     sent = _goto_target_sun_preflight(monkeypatch, seestar)
@@ -587,13 +588,11 @@ def test_goto_target_proceeds_when_sun_safe_or_frame_not_ready(monkeypatch, sees
     assert seestar.goto_target(dict(_GOTO_PARAMS)) is True
     assert [p["method"] for p in sent] == ["iscope_start_view"]
 
-    # 9999.9 sentinel (astropy frame not ready): falls through, as in
-    # _slew_to_ra_dec.
     sent.clear()
     seestar.mark_goto_status_as_stopped()
     seestar.get_altaz_from_eq = lambda *_a, **_kw: [9999.9, 9999.9]
-    assert seestar.goto_target(dict(_GOTO_PARAMS)) is True
-    assert [p["method"] for p in sent] == ["iscope_start_view"]
+    assert seestar.goto_target(dict(_GOTO_PARAMS)) is False
+    assert not sent
 
 
 # June solstice noon at Greenwich: the sun is ~62 deg up in the south, at
@@ -690,9 +689,7 @@ def test_goto_target_refuses_sun_target_without_startup_frame(
     assert [r[2] for r in no_startup_frame_site] == [False]
 
 
-def test_slew_falls_through_without_startup_frame_or_site(monkeypatch, seestar):
-    """Compatibility: no start-up frame and the site unset (0/0) must not
-    block the goto; the check is skipped with a warning instead."""
+def test_slew_refuses_without_startup_frame_or_site(monkeypatch, seestar):
     from device import sun_safety as ss
 
     warnings = []
@@ -711,8 +708,8 @@ def test_slew_falls_through_without_startup_frame_or_site(monkeypatch, seestar):
         sent.append(payload) or {"result": "ok"}
     )
 
-    assert seestar._slew_to_ra_dec(list(_SUN_RADEC)) is True
-    assert [p["method"] for p in sent] == ["scope_goto"]
+    assert seestar._slew_to_ra_dec(list(_SUN_RADEC)) is False
+    assert not sent
     assert any("location is not set" in w for w in warnings)
 
 
@@ -2613,6 +2610,7 @@ def test_set_setting_emits_expected_sequence(monkeypatch, seestar):
 
 
 def test_sync_and_move_helpers(monkeypatch, seestar):
+    monkeypatch.setattr(Config, "sun_avoidance_enabled", False)
     monkeypatch.setattr("device.seestar_device.sleep", lambda _s: None)
     seestar.event_state["AutoGoto"] = {"state": "working"}
     assert seestar.is_goto() is True
@@ -2626,7 +2624,7 @@ def test_sync_and_move_helpers(monkeypatch, seestar):
     seestar.is_goto = lambda: False
     assert seestar.stop_goto_target() == "goto stopped already: no action taken"
 
-    seestar.send_message_param_sync = lambda _d: {"ok": True}
+    seestar.send_message_param_sync = lambda _d: {"result": None}
     assert seestar.move_scope(10, 100) is True
 
     # sync_target: blocked when scheduler is working
@@ -3192,6 +3190,7 @@ def test_heartbeat_thread_and_plate_solve(monkeypatch, seestar):
 
 
 def test_slew_sync_stop_and_sound_paths(monkeypatch, seestar):
+    monkeypatch.setattr(Config, "sun_avoidance_enabled", False)
     monkeypatch.setattr("device.seestar_device.sleep", lambda _s: None)
     monkeypatch.setattr("device.seestar_device.time.sleep", lambda _s: None)
 
@@ -3222,6 +3221,7 @@ def test_slew_to_ra_dec_and_sync_target_send_object_params(monkeypatch, seestar)
     testers on firmware 7.75/8.46 confirmed works, and it sidesteps the
     verify-injection wrapper on firmware >= 2706 entirely.
     """
+    monkeypatch.setattr(Config, "sun_avoidance_enabled", False)
     sent = []
     monkeypatch.setattr(
         seestar,
@@ -4613,9 +4613,21 @@ def test_move_scope_refuses_when_sun_lockout_active(seestar):
         set_sun_monitor(prev)
 
 
+def _daytime_jog(monkeypatch):
+    from device.target_frame import MountFrame
+
+    monkeypatch.setattr(Config, "init_lat", 33)
+    monkeypatch.setattr("device.sun_safety.compute_sun_altaz", lambda **kw: (0, 30))
+    monkeypatch.setattr(
+        "device.live_tracker.load_session_mount_frame",
+        lambda *a, **kw: MountFrame.from_identity_enu(),
+    )
+
+
 def test_move_scope_refuses_inside_sun_cone(monkeypatch, seestar):
     """MoveAxis converts the current encoder pointing to sky (az, el) and
     refuses (no scope_speed_move) when it is inside the sun cone."""
+    _daytime_jog(monkeypatch)
     from device import sun_safety as ss
     from device.sun_safety import get_sun_monitor, set_sun_monitor
 
@@ -4635,6 +4647,7 @@ def test_move_scope_refuses_inside_sun_cone(monkeypatch, seestar):
 
 
 def test_move_scope_proceeds_when_sun_safe(monkeypatch, seestar):
+    _daytime_jog(monkeypatch)
     from device import sun_safety as ss
     from device.sun_safety import get_sun_monitor, set_sun_monitor
 
@@ -4653,6 +4666,7 @@ def test_move_scope_proceeds_when_sun_safe(monkeypatch, seestar):
 def test_move_scope_refuses_when_is_sun_safe_raises(monkeypatch, seestar):
     """Fail-safe: an is_sun_safe exception (e.g. ephem blew up) refuses the
     jog rather than letting it through."""
+    _daytime_jog(monkeypatch)
     from device import sun_safety as ss
     from device.sun_safety import get_sun_monitor, set_sun_monitor
 
@@ -4672,10 +4686,8 @@ def test_move_scope_refuses_when_is_sun_safe_raises(monkeypatch, seestar):
         set_sun_monitor(prev)
 
 
-def test_move_scope_falls_through_when_horiz_coord_unavailable(seestar):
-    """When the encoder pointing can't be read (no 'result'), the pre-flight
-    falls through and the jog goes out — the SunSafetyMonitor is the runtime
-    backstop, matching the _slew_to_ra_dec sentinel path."""
+def test_move_scope_refuses_when_horiz_coord_unavailable(seestar, monkeypatch):
+    monkeypatch.setattr(Config, "init_lat", 33)
     from device.sun_safety import get_sun_monitor, set_sun_monitor
 
     prev = get_sun_monitor()
@@ -4683,8 +4695,8 @@ def test_move_scope_falls_through_when_horiz_coord_unavailable(seestar):
     sent = []
     seestar.send_message_param_sync = lambda p: sent.append(p) or {"ok": True}
     try:
-        assert seestar.move_scope(10, 100) is True
-        assert any(p["method"] == "scope_speed_move" for p in sent)
+        assert seestar.move_scope(10, 100) is False
+        assert not any(p["method"] == "scope_speed_move" for p in sent)
     finally:
         set_sun_monitor(prev)
 
@@ -4694,6 +4706,7 @@ def test_move_scope_refuses_jog_whose_path_enters_sun_cone(monkeypatch, seestar)
     mount at az 180 / el 65: 35° away). A full-speed jog toward the sun
     (270° = -el, ~18° in 3 s) would enter the cone and is refused; the same
     jog away from the sun (90° = +el) goes out."""
+    _daytime_jog(monkeypatch)
     from device import sun_safety as ss
     from device.sun_safety import get_sun_monitor, set_sun_monitor
 
@@ -4764,9 +4777,11 @@ def test_move_scope_zero_speed_stop_bypasses_sun_guards(seestar, monkeypatch):
     sent = []
     monkeypatch.setattr(seestar, "is_goto", lambda: False)
     monkeypatch.setattr(
-        seestar, "send_message_param_sync", lambda data: sent.append(data) or {}
+        seestar,
+        "send_message_param_sync",
+        lambda data: sent.append(data) or {"result": None},
     )
-    monkeypatch.setattr(ss, "sun_safety_is_locked_out", lambda: True)
+    monkeypatch.setattr(ss, "sun_safety_is_locked_out", lambda tid: True)
     assert seestar.move_scope(0, 0, 1) is True
     assert sent and sent[0]["params"]["speed"] == 0
 
@@ -4777,9 +4792,11 @@ def test_move_scope_nonzero_speed_refused_during_lockout(seestar, monkeypatch):
     sent = []
     monkeypatch.setattr(seestar, "is_goto", lambda: False)
     monkeypatch.setattr(
-        seestar, "send_message_param_sync", lambda data: sent.append(data) or {}
+        seestar,
+        "send_message_param_sync",
+        lambda data: sent.append(data) or {"result": None},
     )
-    monkeypatch.setattr(ss, "sun_safety_is_locked_out", lambda: True)
+    monkeypatch.setattr(ss, "sun_safety_is_locked_out", lambda tid: True)
     assert seestar.move_scope(90, 100, 1) is False
     assert sent == []
 
@@ -4795,7 +4812,9 @@ def test_move_scope_zero_speed_stop_suppressed_during_jog(seestar, monkeypatch):
     sent = []
     monkeypatch.setattr(seestar, "is_goto", lambda: False)
     monkeypatch.setattr(
-        seestar, "send_message_param_sync", lambda data: sent.append(data) or {}
+        seestar,
+        "send_message_param_sync",
+        lambda data: sent.append(data) or {"result": None},
     )
     monkeypatch.setattr(ss, "sun_safety_jog_in_progress", lambda tid=None: True)
     assert seestar.move_scope(0, 0, 1) is True
@@ -4810,10 +4829,12 @@ def test_move_scope_zero_speed_stop_passes_without_jog(seestar, monkeypatch):
     sent = []
     monkeypatch.setattr(seestar, "is_goto", lambda: False)
     monkeypatch.setattr(
-        seestar, "send_message_param_sync", lambda data: sent.append(data) or {}
+        seestar,
+        "send_message_param_sync",
+        lambda data: sent.append(data) or {"result": None},
     )
     monkeypatch.setattr(ss, "sun_safety_jog_in_progress", lambda tid=None: False)
-    monkeypatch.setattr(ss, "sun_safety_is_locked_out", lambda: True)
+    monkeypatch.setattr(ss, "sun_safety_is_locked_out", lambda tid: True)
     assert seestar.move_scope(0, 0, 1) is True
     assert sent and sent[0]["params"]["speed"] == 0
 
@@ -5640,6 +5661,7 @@ def _run_framed_mosaic(monkeypatch, seestar, scale, angle):
 
 
 def test_framed_mosaic_goto_carries_the_mosaic_frame(monkeypatch, seestar):
+    monkeypatch.setattr(Config, "sun_avoidance_enabled", False)
     # seestar-spec (READ): set_setting {"mosaic": ...} only estimates hours; the
     # capture mosaic comes from iscope_start_view's mosaic object, and capture
     # setup resets it when absent, so the goto must carry all three members.
@@ -5655,6 +5677,8 @@ def test_framed_mosaic_goto_carries_the_mosaic_frame(monkeypatch, seestar):
 
 
 def test_plain_goto_sends_no_mosaic_frame(monkeypatch, seestar):
+    monkeypatch.setattr(Config, "sun_avoidance_enabled", False)
+
     class FakeCoord:
         ra = SimpleNamespace(hour=1.5)
         dec = SimpleNamespace(deg=22.25)
