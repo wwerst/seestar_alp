@@ -2536,6 +2536,13 @@ def _patch_unified_start_env(monkeypatch, tmp_path):
             pass
 
     monkeypatch.setattr("device.alpaca_client.AlpacaClient", FakeAlpaca)
+    # These route tests use the two built-in landmarks. Keep the visibility
+    # calculation real without downloading and parsing the full FAA dataset.
+    from scripts.trajectory import faa_dof
+
+    monkeypatch.setattr(
+        faa_dof, "fetch_nearby_landmarks", lambda site: list(faa_dof.DEFAULT_LANDMARKS)
+    )
     # GPS at Dockweiler so DEFAULT_LANDMARKS hit visibility.
     monkeypatch.setattr(
         "scripts.trajectory.observer.fetch_telescope_lonlat",

@@ -1297,7 +1297,7 @@ def test_run_loads_persisted_cable_wrap_state(tmp_path, monkeypatch):
                 return {"result": [45.0, -60.0], "Timestamp": f"{time.time():.6f}"}
             return {"result": None}
 
-    monkeypatch.setattr(lt, "AlpacaClient", lambda *a, **kw: _FakeCli())
+    monkeypatch.setattr(lt, "get_mount_client", lambda *a, **kw: _FakeCli())
 
     session = LiveTrackSession(
         telescope_id=190,
@@ -1359,7 +1359,7 @@ def test_run_preslew_move_failure_is_terminal(tmp_path, monkeypatch):
                 return {"result": [45.0, 0.0], "Timestamp": f"{time.time():.6f}"}
             return {"result": None}
 
-    monkeypatch.setattr(lt, "AlpacaClient", lambda *a, **kw: _FakeCli())
+    monkeypatch.setattr(lt, "get_mount_client", lambda *a, **kw: _FakeCli())
 
     session = _preslew_session(191, tmp_path)
     session._run()

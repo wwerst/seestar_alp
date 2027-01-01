@@ -9,6 +9,23 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _use_bundled_earth_orientation_data(pytestconfig):
+    """Keep network retries out of timed goto and visibility tests.
+
+    Astropy ships current IERS tables. Manual system runs keep their own
+    configuration so this fixture never changes a real telescope session.
+    """
+    if pytestconfig.getoption("--target", default=None):
+        yield
+        return
+
+    from astropy.utils import iers
+
+    with iers.conf.set_temp("auto_download", False):
+        yield
+
+
 @pytest.fixture(autouse=True)
 def _isolate_plant_limits_state(tmp_path_factory, monkeypatch):
     """Point the cable-wrap state file at a per-test tmp path.

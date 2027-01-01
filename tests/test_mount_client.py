@@ -13,9 +13,8 @@ Three concerns are covered:
    only when the telescope is registered AND connected, and falls back to
    the HTTP client (unregistered, not-connected, force_http param, or the
    ``[mount_client] force_http`` config escape hatch).
-3. Thread safety — concurrent in-process ``method_sync`` calls funnel
-   through the device's ``_send_lock`` and stay correlated (no interleave,
-   no cross-talk).
+3. Concurrent callers receive their own replies from a serializing fake.
+   The simulator integration test exercises the real device locks and socket.
 """
 
 from __future__ import annotations
@@ -82,8 +81,8 @@ class _RaisingSeestar:
 class _LockingSeestar:
     """Fake Seestar that models ``send_message_param``'s locked send region.
 
-    The critical section is guarded by an ``_send_lock`` (RLock, as the real
-    device uses) and tracks peak concurrency. Each reply echoes the caller's
+    A single test lock models the serialized socket write and tracks
+    peak concurrency. Each reply echoes the caller's
     ``seq`` so cross-talk between concurrent callers is detectable.
     """
 
@@ -383,7 +382,7 @@ def test_concurrent_method_sync_serialized_by_send_lock():
 
     # No cross-talk: every caller got its own correlated reply back.
     assert errors == []
-    # The device _send_lock serialized every send — no two sends overlapped.
+    # The fake serialized every send — no two sends overlapped.
     assert dev.max_concurrency == 1
     assert dev.calls == 8 * 50
 
