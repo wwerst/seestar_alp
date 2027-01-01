@@ -995,35 +995,93 @@ class SunSafetyMonitor:
             )
 
 
+class EncoderClock:
+    """Check one continuous encoder stream against host monotonic time.
+
+    Firmware without a Timestamp field remains supported. Once observed,
+    the timestamp must stay present and advance, allowing short duplicate
+    intervals on mounts reporting whole seconds.
+    """
+
+    MAX_SKEW_S = 2.0
+
+    def __init__(self):
+        self.last_fw = None
+        self.first_fw = None
+        self.start = self.last_progress = 0.0
+
+    @staticmethod
+    def parse(raw) -> float | None:
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("invalid firmware timestamp") from exc
+        if isinstance(raw, bool) or not math.isfinite(value):
+            raise ValueError("invalid firmware timestamp")
+        return value
+
+    def observe(self, fw_t, now: float) -> None:
+        fw = self.parse(fw_t)
+        if fw is None:
+            if self.last_fw is not None:
+                raise ValueError("firmware timestamp disappeared")
+            return
+        if self.last_fw is None:
+            self.first_fw = self.last_fw = fw
+            self.start = self.last_progress = now
+            return
+        if fw < self.last_fw:
+            raise ValueError("firmware timestamp went backwards")
+        if fw == self.last_fw and now - self.last_progress >= self.MAX_SKEW_S:
+            raise ValueError("firmware timestamp stalled")
+        if abs((fw - self.first_fw) - (now - self.start)) > self.MAX_SKEW_S:
+            raise ValueError("firmware timestamp out of sync with host")
+        if fw > self.last_fw:
+            self.last_progress, self.last_fw = now, fw
+
+
+def encoder_angles(reply) -> tuple[float, float] | None:
+    """Validate a raw horizontal reply, returning encoder (alt, az)."""
+    if (
+        not isinstance(reply, dict)
+        or reply.get("error") is not None
+        or reply.get("code", 0) != 0
+        or not isinstance(reply.get("result"), (list, tuple))
+    ):
+        return None
+    result = reply["result"]
+    try:
+        if isinstance(result[0], bool) or isinstance(result[1], bool):
+            return None
+        alt, az = float(result[0]), float(result[1])
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if not (-90 <= alt <= 90 and math.isfinite(az)):
+        return None
+    return alt, az
+
+
 def make_scope_altaz_reader(method_sync: Callable[..., object]) -> AltazReader:
     """Return fresh (az, el) in encoder coordinates, never sky coordinates."""
+
+    clock = EncoderClock()
 
     def _read() -> Optional[tuple[float, float]]:
         try:
             start = time.monotonic()
             resp = method_sync("scope_get_horiz_coord")
+            now = time.monotonic()
+            angles = encoder_angles(resp)
+            if now - start > 2.0 or angles is None:
+                return None
+            clock.observe(resp.get("Timestamp"), now)
         except Exception:
             logger.debug("scope_get_horiz_coord failed", exc_info=True)
             return None
-        if (
-            time.monotonic() - start > 2.0
-            or not isinstance(resp, dict)
-            or resp.get("error") is not None
-            or resp.get("code", 0) != 0
-            or not isinstance(resp.get("result"), (list, tuple))
-        ):
-            return None
-        result = resp["result"]
-        try:
-            if isinstance(result[0], bool) or isinstance(result[1], bool):
-                return None
-            enc_alt = float(result[0])
-            enc_az = float(result[1])
-        except (TypeError, ValueError, IndexError, KeyError):
-            return None
-        if not (-90 <= enc_alt <= 90 and math.isfinite(enc_az)):
-            return None
-        return enc_az % 360.0, enc_alt
+        alt, az = angles
+        return az % 360.0, alt
 
     return _read
 
@@ -1074,6 +1132,10 @@ __all__ = [
     "DEFAULT_ALT_THRESHOLD_DEG",
     "DEFAULT_MIN_SEPARATION_DEG",
     "AltazReader",
+    "EncoderClock",
+    "check_command_path",
+    "command_sun_options",
+    "encoder_angles",
     "RawJogCommand",
     "SafetyTrip",
     "SunSafetyLocked",

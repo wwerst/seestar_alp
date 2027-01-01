@@ -33,6 +33,7 @@ from device.geometry import (
     wrap_pm180,
 )
 from device.motor_reply import motion_reply_ok
+from device.sun_safety import EncoderClock, encoder_angles
 from device.servo_core import AngleConv, AxisMode, MagFn, servo_tick
 
 
@@ -126,12 +127,11 @@ class _MoveClock:
     stall, reset or jump must never extend the command stream indefinitely.
     """
 
-    _SLACK_S = 2.0  # observed p99 command interval
-
     def __init__(self, start, fw_start, duration, settle_s):
-        self.start = self.last_progress = start
-        self.fw_start = self.last_fw = fw_start
-        self.deadline = start + duration + settle_s + self._SLACK_S
+        self.fw_start = fw_start
+        self.progress = EncoderClock()
+        self.progress.observe(fw_start, start)
+        self.deadline = start + duration + settle_s + EncoderClock.MAX_SKEW_S
         if not math.isfinite(self.deadline):
             raise ValueError("invalid finite-move deadline")
 
@@ -141,21 +141,11 @@ class _MoveClock:
 
     def sample(self, fw_now, host_elapsed):
         self.check_deadline()
-        if self.fw_start is None:
-            return host_elapsed
-        now = time.monotonic()
-        if fw_now is None:
-            raise MotionCommandError("firmware timestamp disappeared")
-        if fw_now < self.last_fw:
-            raise MotionCommandError("firmware timestamp went backwards")
-        if fw_now > self.last_fw:
-            self.last_progress, self.last_fw = now, fw_now
-        elif now - self.last_progress >= self._SLACK_S:
-            raise MotionCommandError("firmware timestamp stalled")
-        elapsed = fw_now - self.fw_start
-        if abs(elapsed - (now - self.start)) > self._SLACK_S:
-            raise MotionCommandError("firmware timestamp out of sync with host")
-        return elapsed
+        try:
+            self.progress.observe(fw_now, time.monotonic())
+        except ValueError as exc:
+            raise MotionCommandError(str(exc)) from exc
+        return host_elapsed if self.fw_start is None else fw_now - self.fw_start
 
 
 def _check_tick_path(
@@ -244,8 +234,6 @@ def speed_move(cli: MountClient, speed: int, angle: int, dur_sec: int) -> None:
     calling `cli.method_sync("scope_speed_move", ...)` directly, so it
     stays the single privileged motion source during the lockout window.
     """
-    # Lazy import so this module stays importable without the sun_safety
-    # module in minimal environments (scripts, unit tests of other parts).
     from device.sun_safety import SunSafetyLocked, sun_safety_is_locked_out
 
     if sun_safety_is_locked_out(getattr(cli, "device", None)):
@@ -347,42 +335,20 @@ def measure_altaz_timed(
     """
     del loc  # intentionally unused; raw encoder values are location-agnostic
 
-    def _call_once():
+    for attempt in range(2):
         _check_cancelled(stop_signal)
         resp = cli.method_sync("scope_get_horiz_coord")
-        if not isinstance(resp, dict) or "result" not in resp:
-            return None, resp
-        try:
-            alt = float(resp["result"][0])
-            az = float(resp["result"][1])
-        except (TypeError, ValueError, IndexError, KeyError):
-            return None, resp
-        if not (math.isfinite(alt) and math.isfinite(az)):
-            return None, resp
-        return resp, resp
-
-    resp, raw = _call_once()
-    if resp is None:
-        _wait_motion(0.1, stop_signal)
-        resp, raw = _call_once()
-    if resp is None:
-        raise RuntimeError(
-            f"scope_get_horiz_coord returned unexpected payload: {raw!r}"
-        )
-    result = resp["result"]
-    # Firmware returns [alt, az] as a 2-element list.
-    alt_deg = float(result[0])
-    az_deg = float(result[1])
-    ts_raw = resp.get("Timestamp")
-    fw_t: Optional[float] = None
-    if ts_raw is not None:
-        try:
-            fw_t = float(ts_raw)
-        except (TypeError, ValueError):
-            fw_t = None
-        if fw_t is not None and not math.isfinite(fw_t):
-            raise MotionCommandError("non-finite firmware timestamp")
-    return alt_deg, wrap_pm180(az_deg), fw_t
+        angles = encoder_angles(resp)
+        if angles is not None:
+            alt_deg, az_deg = angles
+            try:
+                fw_t = EncoderClock.parse(resp.get("Timestamp"))
+            except ValueError as exc:
+                raise MotionCommandError(str(exc)) from exc
+            return alt_deg, wrap_pm180(az_deg), fw_t
+        if not attempt:
+            _wait_motion(0.1, stop_signal)
+    raise RuntimeError(f"scope_get_horiz_coord returned unexpected payload: {resp!r}")
 
 
 def set_tracking(cli: MountClient, enabled: bool) -> None:

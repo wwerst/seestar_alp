@@ -113,3 +113,56 @@ def test_measurement_age_and_braking_count_toward_cable_limit():
         433, 20, 0, 237, 1, limits=limits, previous_rate=1, age_s=0.5
     )
     assert reason == "cable_wrap"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": {"code": 7}, "result": [10, 20]},
+        {"code": 5, "result": [10, 20]},
+        {"result": [True, 10]},
+        {"result": [1, False]},
+        {"result": [-91, 12]},
+        {"result": "12"},
+    ],
+)
+def test_reject_invalid_encoder_reply_across_controllers(monkeypatch, reply):
+    from types import SimpleNamespace
+    from device.sun_safety import make_scope_altaz_reader
+
+    monkeypatch.setattr(vc, "time", FakeClock())
+    mount = SimpleNamespace(method_sync=lambda _: reply)
+    assert make_scope_altaz_reader(mount.method_sync)() is None
+    with pytest.raises(RuntimeError, match="unexpected payload"):
+        vc.measure_altaz_timed(mount, None)
+
+
+@pytest.mark.parametrize("bad", [None, 42, 41, 50, math.nan, math.inf, True, "bad"])
+def test_monitor_does_not_renew_permission_on_stale_timestamp(monkeypatch, bad):
+    from device import sun_safety as ss
+
+    clock = FakeClock()
+    monkeypatch.setattr(ss, "time", clock)
+    stamps = iter(["42", 42, bad])
+    reader = ss.make_scope_altaz_reader(
+        lambda _: {"result": [10, 20], "Timestamp": next(stamps)}
+    )
+    assert reader() == (20, 10)
+    clock.sleep(0.5)
+    assert reader() == (20, 10)
+    clock.sleep(1.5)
+    assert reader() is None
+
+
+def test_monitor_supports_old_firmware_and_progressing_clock(monkeypatch):
+    from device import sun_safety as ss
+
+    clock = FakeClock()
+    monkeypatch.setattr(ss, "time", clock)
+    legacy = ss.make_scope_altaz_reader(lambda _: {"result": [10, 20]})
+    fresh = ss.make_scope_altaz_reader(
+        lambda _: {"result": [10, 20], "Timestamp": str(clock.time())}
+    )
+    for _ in range(3):
+        clock.sleep(10)
+        assert fresh() == legacy() == (20, 10)
