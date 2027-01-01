@@ -583,13 +583,28 @@ def test_05_htmx_fragment_endpoints(front_sim_bridge):
 
 def test_auth_warning_poll_after_authentication(front_sim_bridge, monkeypatch):
     client = front_sim_bridge["client"]
-    monkeypatch.setattr(front_app, "check_needs_auth", lambda tid: tid == 1)
+    monkeypatch.setattr(front_app, "_auth_needs_cache", {})
+    monkeypatch.setattr(front_app, "is_emulator_telescope", lambda tid: False)
+    monkeypatch.setattr(front_app, "_AUTH_CACHE_TTL", 0)
+    real_method_sync = front_app.method_sync
+    verified = False
+
+    def method_sync(method, telescope_id=1, **kwargs):
+        if method == "pi_is_verified":
+            return verified
+        return real_method_sync(method, telescope_id, **kwargs)
+
+    monkeypatch.setattr(front_app, "method_sync", method_sync)
     page = client.simulate_get("/1/")
     assert 'hx-get="/1/auth-status"' in page.text
     headers = {"HX-Request": "true", "HX-Target": "auth-warning-container"}
     warning = client.simulate_get("/1/auth-status", headers=headers)
     assert "Authentication required" in warning.text
-    monkeypatch.setattr(front_app, "check_needs_auth", lambda tid: False)
+    verified = "Offline"
+    assert client.simulate_get("/1/auth-status", headers=headers).status_code == 204
+    verified = None  # Reconnected, no acknowledgement yet.
+    assert client.simulate_get("/1/auth-status", headers=headers).status_code == 200
+    verified = True
     cleared = client.simulate_get("/1/auth-status", headers=headers)
     assert cleared.status_code == 204
     assert cleared.headers["hx-reswap"] == "none"

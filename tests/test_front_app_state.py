@@ -3694,6 +3694,19 @@ def test_check_needs_auth_false_when_offline(monkeypatch):
     assert front_app.check_needs_auth(1) is False
 
 
+@pytest.mark.parametrize("online", [False, True])
+def test_offline_does_not_suppress_auth_warning_on_reconnect(monkeypatch, online):
+    # Either the API or the device RPC can report that the telescope is offline.
+    monkeypatch.setattr(front_app, "check_api_state", lambda _tid: online)
+    monkeypatch.setattr(front_app, "method_sync", lambda *_args: "Offline")
+    assert front_app.check_needs_auth(1) is False
+    monkeypatch.setattr(front_app, "check_api_state", lambda _tid: True)
+    monkeypatch.setattr(front_app, "method_sync", lambda *_args: None)
+    assert front_app.check_needs_auth(1) is True
+    monkeypatch.setattr(front_app, "method_sync", lambda *_args: True)
+    assert front_app.check_needs_auth(1) is False
+
+
 def test_check_needs_auth_false_for_old_firmware(monkeypatch):
     # Old firmware has no pi_is_verified → method_sync returns error dict → no warning
     monkeypatch.setattr(front_app, "check_api_state", lambda _tid: True)

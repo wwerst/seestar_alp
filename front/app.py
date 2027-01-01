@@ -938,6 +938,7 @@ _auth_needs_cache: dict[
     int, tuple[bool, float]
 ] = {}  # stores confirmed (needs_auth, expiry) pairs
 _AUTH_CACHE_TTL = 10.0  # seconds
+_AUTH_OFFLINE = object()
 
 
 def check_needs_auth(telescope_id):
@@ -961,6 +962,11 @@ def check_needs_auth(telescope_id):
             return val
 
     result_val = _check_needs_auth_uncached(telescope_id)
+    if result_val is _AUTH_OFFLINE:
+        # Suppress the banner while disconnected, but never treat a disconnect
+        # as evidence of authentication for a later connection.
+        _auth_needs_cache.pop(telescope_id, None)
+        return False
     if result_val is None:
         # Timeout — the device may be busy during an imaging session, which is
         # indistinguishable from firmware 7.32+ silently ignoring an unauthenticated
@@ -978,7 +984,7 @@ def check_needs_auth(telescope_id):
 
 def _check_needs_auth_uncached(telescope_id):
     if not check_api_state(telescope_id):
-        return False
+        return _AUTH_OFFLINE
     try:
         result = method_sync("pi_is_verified", telescope_id)
         # Authenticated: firmware returns result: True (bare boolean from method_sync)
@@ -1005,15 +1011,15 @@ def _check_needs_auth_uncached(telescope_id):
         # A device-layer sync-call timeout, wrapped as an error string, means
         # exactly what an HTTP-layer timeout (None, above) means: the firmware
         # never replied. Without this, that error string falls through to the
-        # "Offline" return False below and the auth warning never fires.
+        # offline case below and the auth warning never fires.
         if isinstance(result, str) and result.startswith(
             "Error: Exceeded allotted wait time"
         ):
             return None
-        # "Offline" string → device layer explicitly says offline.
-        return False
+        # An offline or unreadable reply cannot confirm authentication.
+        return _AUTH_OFFLINE
     except Exception:
-        return False
+        return _AUTH_OFFLINE
 
 
 def _model_family(model):
