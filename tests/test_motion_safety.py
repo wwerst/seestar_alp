@@ -204,3 +204,44 @@ def test_fake_mount_obeys_expiry_and_axis_stops(preslew):
     assert mount.state.el_deg == 85
     assert mount.state.cum_az_deg == 450
     assert mount.state.cmd_v_az_degs == mount.state.cmd_v_el_degs == 0
+
+
+def test_unstow_checks_rotated_sky_path_before_moving(preslew, monkeypatch):
+    _, mount, session = preslew
+    mount.set_position(el_deg=-90.0)
+    # At encoder elevation -60 the optical axis crosses sky elevation +30.
+    session._provider.mount_frame = MountFrame.from_euler_deg(0, -90, 0)
+
+    def check(az, el, **options):
+        return ss.angular_separation(az, el, 0, 30) > options[
+            "min_separation_deg"
+        ], "inside solar cone"
+
+    seen = []
+
+    def options(telescope_id):
+        seen.append(telescope_id)
+        return {"min_separation_deg": 10}
+
+    monkeypatch.setattr(ss, "monitor_options", options)
+    monkeypatch.setattr(ss, "is_sun_safe", check)
+    session._auto_slew(mount, None)
+    assert session.status().exit_reason == "sun_avoidance"
+    assert "inside solar cone" in session.status().errors[-1]
+    assert seen == [session.telescope_id]
+    assert mount.commands == []
+
+
+@pytest.mark.parametrize("start_el", [-90.0, 0.0])
+def test_missing_site_refuses_preslew_without_motor(preslew, monkeypatch, start_el):
+    _, mount, session = preslew
+    mount.set_position(el_deg=start_el)
+
+    def unavailable(_telescope_id):
+        raise ValueError("unknown site")
+
+    monkeypatch.setattr(ss, "monitor_options", unavailable)
+    session._auto_slew(mount, None)
+    assert session.status().exit_reason == "sun_avoidance"
+    assert "unknown site" in session.status().errors[-1]
+    assert mount.commands == []
