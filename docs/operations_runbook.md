@@ -1,5 +1,11 @@
 # Operations runbook — Seestar S50 (seestar_alp fork)
 
+> **Safety warning**
+> Avoid daylight motion and unattended operation with this version. The
+> emergency jog can cross the Sun, and the monitor reads only the primary
+> telescope. A lost browser connection can leave a calibration jog active.
+> No hardware validation has been performed for the integrated changes.
+
 A concise field guide for running the mount: what the process is, how to set up
 a site, how to calibrate at dusk and at night, how to track aircraft, and how
 to react when the telescope's wifi uplink saturates. Every route, UI label, and
@@ -22,24 +28,29 @@ The mount firmware itself exposes three telescope-side TCP ports over wifi:
 **4700** (RPC/commands), **4800** (raw preview/stack frames), **4554** (RTSP
 H.264 video). All three share the telescope's single wifi uplink — see §6.
 
-**Motion sessions.** Anything that drives the mount runs as a *session* object
-with its own worker thread, started/stopped through a per-feature manager:
-live tracking (`device/live_tracker.py`), rotation calibration
+**Motion sessions.** Feature managers coordinate sessions with their own
+worker threads. These include live tracking (`device/live_tracker.py`), rotation calibration
 (`device/rotation_calibration.py`), calibrate-motion
 (`device/calibrate_motion.py`), nighttime calibration
 (`device/nighttime_calibration.py`, including its hands-free auto-runner), and
 the sky-visibility mapper (`device/visibility_mapper.py`, which slews between
 sample cells). Only one should own the mount at a time.
 
-**Sun-safety watchdog.** `SunSafetyMonitor` (`device/sun_safety.py`) is an
-always-on daemon started once by the LiveTracker runner. It senses the mount's
-sky pointing from the raw motor encoder (`scope_get_horiz_coord`, so it stays
-sighted even before plate-solve alignment). When the sun is above
-`alt_threshold_deg` and the optical axis enters the sun cone it: sets an
-emergency lockout, **jogs the mount away first**, then aborts every active
-session (`_abort_active_sessions` fans out a stop to all managers above),
-waits, and clears the lockout. The S50 has no solar filter, so this is a
-hard-safety system, not a convenience.
+**Motion transport.** The live tracker, rotation calibration and calibration
+motion sessions use `get_mount_client`. For a connected local telescope on
+the configured Alpaca port, they can call the device directly. Those calls
+skip HTTP logging and the `action_*` user hooks. To restore HTTP, set
+`force_http = true` in `[mount_client]`, reload configuration and restart
+the session. Other endpoints always use HTTP. Both paths use the same
+`servo_tick` control math. The transport change leaves the tick rate unchanged.
+
+**Sun-safety watchdog.** When enabled, the LiveTracker runner starts one
+`SunSafetyMonitor`. It compares the primary telescope's encoder readings
+with the Sun's sky position. The monitor does not apply the saved rotation
+calibration. A trip requests an emergency jog and asks feature managers to
+stop. Its direction calculation scores the endpoint, so a jog can pass
+through the Sun on the way. Stopping the managers also leaves gaps for
+scheduler and firmware commands. See the [safety backlog](../plans/mountservice_migration.md#4-safety-gaps).
 
 **Where the always-on "MountService" is headed.** Today mount ownership is
 *split*: the device server owns the RPC socket, the LiveTracker runner owns the
@@ -68,14 +79,11 @@ long = -123.45   # decimal degrees; set to 0 to guess from IP address
 
 The sun-safety monitor reads these (`Config.init_lat` / `Config.init_long`).
 
-> **FAIL-CLOSED SAFETY NOTE.** If lat/long are left at `0,0` (Null Island), the
-> monitor **cannot compute the sun's position** and logs
-> `SUN SAFETY BLIND: observer location is not set (lat/long = 0,0) ... NOT
-> protecting the mount`. It then **fails closed**: the `is_sun_safe`
-> pre-flight checks refuse mount motion rather than risk pointing at an
-> unknown-position sun. In other words, an unset site does not silently
-> disable protection — it blocks motion. Always set a real site before daytime
-> or dusk work.
+> **An unset site leaves gaps in protection.** At `0,0` the monitor logs
+> `SUN SAFETY BLIND` and skips the check. Some paths refuse motion, while
+> a goto without a startup frame can still proceed. A missing encoder
+> reading can also leave a manual jog unchecked. Enter the real site
+> coordinates and verify them before use.
 
 The `[sun_avoidance]` section tunes the guard (all optional):
 `enabled`, `min_separation_deg` (default 30°), `alt_threshold_deg`
@@ -119,10 +127,9 @@ landmarks.
 Same page, **`🌙 Nighttime (plate solve)`** mode. Once it's dark enough to
 solve fields:
 
-- Press **`🤖 Auto-calibrate (3 sightings)`** (`#cal-night-auto`). This runs the
-  hands-free `NighttimeAutoRunner`: it slews the mount to a spread of sky
-  waypoints, captures and **plate-solves each field on the Seestar's onboard
-  solver**, and fits the same 3-DOF mount rotation as the daytime workflow.
+- **Known issue with Auto-calibrate** — the route requires an interactive
+  nighttime session and the runner rejects that same active session.
+  Use manual sightings until the ownership check is fixed (B1).
 - The header reads **`Sightings: 0/3`** — it needs
   `MIN_SIGHTINGS_FOR_APPLY = 3` solved points before it will apply a solution
   (the 3-DOF fit is ill-conditioned below three).
@@ -130,7 +137,7 @@ solve fields:
   refraction in the AltAz transform (`device/nighttime_calibration.py`),
   which matters increasingly below ~60° elevation. The auto-runner keeps
   sightings above `MIN_SIGHTING_ALTITUDE_DEG = 10°`.
-- You can also press **`📷 Capture sighting`** (`#cal-night-capture`) to add
+- Press **`📷 Capture sighting`** (`#cal-night-capture`) to add
   points manually.
 
 ---

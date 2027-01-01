@@ -5,10 +5,12 @@ with the safety gaps and follow-ups found while reviewing it. **Update the
 status of every item a PR touches, in that PR**, so this file stays the
 single source of truth.
 
-- **Status as of:** 2026-10-01, written into PR #26 just before it merged.
-- **Line references** are to commit `d2d9130` (PR #26's code). The merge
-  adds only this file and a runbook pointer, so they match `main` right
-  after the merge, and drift after that.
+- **Integration status** — #27 now includes upstream v3.4.0, #28 and #26.
+  The status tables reflect the integrated branch. The detailed findings
+  and line references below describe the original review of `d2d9130`.
+  Consult the current code before implementing those proposals.
+- **Safety first** — resolve S2, S7, S8, S16 and S17 before field operation.
+  The [runbook](../docs/operations_runbook.md) records operational limits.
 - **Item IDs** (`S*`, `M*`, `F*`, `B*`, `H*`, `U*`) are stable; reference
   them in PR titles and commits, e.g. `fix(safety): S1 route joystick
   through move_scope`.
@@ -46,7 +48,7 @@ single source of truth.
 
 | # | Step | Status | Where |
 |---|---|---|---|
-| A1 | Daytime sun sensing from the motor encoder; fail closed on the 0,0 site | **Done** | #23 |
+| A1 | Daytime sun sensing from the motor encoder; fail closed on the 0,0 site | **Partial** | #23, see S8 |
 | A2 | Live-track continuity (re-read `valid_range`, `_poll_once` returns, ADS-B `seen_pos` backdating) | **Done** | #23 |
 | A3 | Cable and motion safety (`unwind_azimuth` forces cum=0, live-track `pre_check`, cable gate in session) | **Done** | #23, #24 |
 | A4 | Boundary hardening (`isfinite` guards, unique atomic-write temp files, HEALPix key, refit clears solution) | **Done** | #23 |
@@ -61,17 +63,14 @@ single source of truth.
 
 ## 3. Recommended order
 
-1. **H0: Hardware A/B of the PR #26 transport.** PR #26 merged without it,
-   and the merge made the in-process transport the default. If anything
-   misbehaves, set `[mount_client] force_http = true` and restart the
-   session. Answer H1–H4 in the same outing.
-2. **Safety and correctness fixes on main.** Each is a small, separate PR:
-   - S1, S2, S3+S4, S5, B1
-   - S9+S10 together with **M2**
-   - S6, S7, S8
-   - then the P2 safety items
-3. **U1: Sync with upstream** before any step that restructures
-   upstream-owned motion code (M4c, M9, M11d, M12).
+1. **Safety and cancellation.** Address S2, S7, S8, S16 and S17 first.
+   Cover the full path and loss of control in simulation. Then address
+   S4, S6, S10, S11 and B1 before expanding automation.
+2. **Verify the transport in simulation.** F2 covers the TCP round trip.
+   F3 adds simulated motion, expiry and stop behavior.
+3. **H0 hardware comparison.** Once the safety gaps are addressed, compare
+   the in-process default with `[mount_client] force_http = true` under
+   supervision. Restart the session after changing transport.
 4. **Behaviour-preserving migration prep:** M1, M3, M4.
 5. **Architecture step 2 (EventHub):**
    - M5 (transport decision), M6 (hub core), then M7 (endpoint and pages).
@@ -81,30 +80,31 @@ single source of truth.
 8. **Tuning, once hardware data exists:** F1, B3, B5 and B4, in parallel
    with steps 4–7.
 
-## 4. Safety gaps on main (independent of the migration)
+## 4. Safety gaps
 
-These all exist on `main` today, are small to fix, and do not need the
-MountService. Every fix must ship with tests: `tests/test_front_app_state.py`
-and `tests/integration/test_simulator_e2e.py` for any front change (see
-AGENTS.md).
+The table tracks fixes since the original review. The detailed examples
+below it describe the earlier implementation. For frontend changes, include
+both route and simulator tests as described in AGENTS.md.
 
 | ID | Pri | Eff | Gap | Status |
 |---|---|---|---|---|
-| S1 | P0 | S | Web joystick sends raw `scope_speed_move`, bypassing lockout, sun pre-flight and jog stop-suppression | Open |
+| S1 | P0 | S | Web joystick sends raw `scope_speed_move`, bypassing lockout, sun pre-flight and jog stop-suppression | Fixed in #27 via move_scope |
 | S2 | P0 | M | Sun monitor and `move_scope` pre-flight treat raw encoder azimuth as sky azimuth | Open |
-| S3 | P0 | S | `track()` sun check tests the provider reference, not the commanded pointing; calibrate-motion is seeded at (0,0) | Open |
-| S4 | P1 | S | Delegated rotation-calibration slews land at pred + start-encoder offset *(inferred)* | Open |
-| S5 | P1 | S | Web sessions call `CumulativeAzTracker.load_or_fresh()` without its argument, so they discard the cable-wrap datum | Open |
-| S6 | P1 | S | `Seestar.goto_target` has no sun pre-flight and no lockout check | Open |
+| S3 | P0 | S | `track()` sun check tests the provider reference, not the commanded pointing; calibrate-motion is seeded at (0,0) | Fixed in #27 for the commanded pointing. Frame handling remains in S2 |
+| S4 | P1 | S | Delegated rotation-calibration slews land at pred + start-encoder offset *(inferred)* | Partial in #27. A nudge between ticks can invalidate the inferred offset |
+| S5 | P1 | S | Web sessions call `CumulativeAzTracker.load_or_fresh()` without its argument, so they discard the cable-wrap datum | Loader call fixed in #27. Web calibration still omits az_limits |
+| S6 | P1 | S | `Seestar.goto_target` has no sun pre-flight and no lockout check | Pre-flight added in #27. Lockout and missing-site handling remain open |
 | S7 | P1 | M | Watchdog abort leaves the scheduler and firmware gotos running; legacy routes ignore session ownership | Open |
 | S8 | P1 | M | Sun monitor fails open when blind; only senses and jogs the primary scope | Open |
-| S9 | P1 | S | Sun monitor freezes the site at startup | Open |
+| S9 | P1 | S | Sun monitor freezes the site at startup | Fixed in #27 by resolving the site on each tick |
 | S10 | P1 | S | Hard-coded `127.0.0.1` while the device server binds `Config.ip_address` | Open |
 | S11 | P2 | S | Lockout gates only `speed_move`/`move_scope`; check-then-send is not atomic; no cool-down | Open |
 | S12 | P2 | M | Sun reader and jog queue behind the single-threaded device HTTP server *(latent, inferred)* | Open (fixed by M2) |
 | S13 | P2 | M | Rotation calibration and calibrate-motion can co-drive the mount *(inferred)* | Open |
 | S14 | P2 | S | Federation (telescope 0) motion fans out with no per-scope checks | Open |
 | S15 | P2 | M | `track()` has no runtime elevation-limit gate; el limits are hard-coded | Open |
+| S16 | P0 | M | Emergency jog can cross the Sun. At (0°, 85°) with the Sun at (0°, 70°), the default jog points down through 70°. Check the full path and physical limits. | Open |
+| S17 | P0 | M | Calibration jog survives a lost freeze request. Require periodic renewal, expire movement on the server and reject delayed jogs after stop. | Open |
 
 **S1. Joystick bypasses sun safety.**
 - `TelescopePositionResource.on_post` (`front/app.py:7745-7772`) sends
@@ -335,7 +335,7 @@ before behaviour-changing ones. "Author" means the step comes from A8–A11;
   - The jog is still sent while locked out.
   - Exit-stop suppression still works during a jog.
   - The sun-trip drill passes on both transports.
-- **Risk:** the monitor now contends on `Seestar._send_lock`.
+- **Risk:** the monitor now contends on `Seestar._socket_write_lock`.
 
 **M3. Front transport consolidation.**
 - Replace `AlpacaClient("127.0.0.1", …)` at `front/app.py:5044, 5107, 5241,
@@ -463,15 +463,15 @@ before behaviour-changing ones. "Author" means the step comes from A8–A11;
 |---|---|---|---|---|
 | F0 | P2 | S | Correct the PR #26 text: transport is default-on, not "opt-in"; nighttime and visibility do not use the factory; the "~0.2°" claim depends on F1 | **Done** (PR body edited at merge; commit messages are immutable) |
 | F1 | P1 | M | Re-tune `tick_dt`/`latency_s` so the in-process gain reaches tracking | Open |
-| F2 | P2 | M | Integration test: real `Seestar` over the simulator socket through `InProcessMount` | Open |
+| F2 | P2 | M | Integration test: real `Seestar` over the simulator socket through `InProcessMount` | Covered in test_mount_transport_matches_alpaca_over_simulator_socket |
 | F3 | P2 | M | Simulator kinematics + end-to-end mount-driving session test | Open |
 | F4 | P2 | S | Session unit tests through the real `get_mount_client` factory | Open |
-| F5 | P2 | S | Document `mount_client`/`force_http`/`servo_core` in the runbook; note the user_hooks `action_*` change | Open |
-| F6 | P3 | S | Harden `get_mount_client`: loopback-only shortcut, `force_http` string parsing, logged import failure | Open |
+| F5 | P2 | S | Document `mount_client`/`force_http`/`servo_core` in the runbook; note the user_hooks `action_*` change | Done in the integrated runbook |
+| F6 | P3 | S | Harden `get_mount_client`: loopback-only shortcut, `force_http` string parsing, logged import failure | Partial. Host and port are checked. String parsing and import logging remain open |
 | F7 | P3 | S | `InProcessMount` pins the `Seestar` object; re-resolve on reconnect (fold into M8) | Open |
 | F8 | P3 | S | Broaden `servo_core` coverage: more streaming golden traces, numpy-vs-math edge tests, 237-constant parity | Open |
 | F9 | P3 | S | Delete the now-dead `_rate_to_speed` (`device/velocity_controller.py:131`) | Open |
-| U1 | P2 | M | Sync with upstream `smart-underworld/seestar_alp` (last merged at `df14fe0`, 2026-04-22; upstream has shipped v3.2.2 since) | Open |
+| U1 | P2 | M | Sync with upstream `smart-underworld/seestar_alp` | Integrated v3.4.0 at 14236814 |
 
 - **F1.** The tick rate is still `TICK_DT_S=0.5` / `LATENCY_S=0.4`
   (`device/streaming_controller.py:53-54`), and the movers default
