@@ -33,13 +33,16 @@ from typing import Any, Callable
 import numpy as np
 from astropy.coordinates import EarthLocation
 
+from device.geometry import angular_separation_deg
 from device.plant_limits import AzimuthLimits, CumulativeAzTracker
-from device.reference_provider import ReferenceProvider
+from device.reference_provider import ReferenceProvider, reference_azimuth_offset
 from device.servo_core import AngleConv, AxisMode, MagFn, servo_tick
 from device.sun_safety import (
+    EncoderClock,
     SunSafetyLocked,
     is_sun_safe as _is_sun_safe,
-    monitor_options,
+    check_command_path,
+    command_sun_options,
 )
 from device.velocity_controller import (
     MAIN_RATE_DEGS,
@@ -118,9 +121,10 @@ class TickInfo:
     err_az_deg: float
     err_el_deg: float
     ref_stale: bool
-    # Actual encoder-minus-provider offsets, fixed at the start of tracking.
+    # Reference offsets, fixed at the start of tracking.
     anchor_az_deg: float | None = None
     anchor_el_deg: float | None = None
+    encoder_az_deg: float | None = None
 
 
 @dataclass
@@ -138,6 +142,11 @@ class TrackResult:
     final_cum_az_deg: float
     final_el_deg: float
     errors: list[str] = field(default_factory=list)
+    # Measured vs raw reference at read time, without lead, anchor or trims.
+    # This uses the encoder and assumed frame, not an independent plate solve.
+    acquisition_error_deg: float | None = None
+    sky_err_rms: float | None = None
+    sky_err_peak: float | None = None
 
 
 @dataclass
@@ -268,6 +277,7 @@ def track(
     tick_callback: Callable[[TickInfo], None] | None = None,
     lease_expired: Callable[[], bool] | None = None,
     sample_current: Callable[[], bool] | None = None,
+    absolute_mode: bool = False,
 ) -> TrackResult:
     """Indefinite FF+FB tick loop tracking a ReferenceProvider.
 
@@ -277,8 +287,10 @@ def track(
     - On each tick, samples `provider(t_now + latency_s)`, computes FF+FB
       command, clamps per-axis, issues `scope_speed_move(speed, angle,
       dur=TICK_CMD_DUR_S)`.
-    - On exit (any reason) issues a single zero-speed command and flushes
-      az_tracker state to disk if provided.
+    - Absolute mode aligns the cable and encoder datums, retaining pointing
+      error for feedback. Relative mode anchors both axes at engagement.
+    - Explicitly stops on a transition to zero as well as on exit.
+      Only real sessions persist their supplied cable tracker.
 
     `dry_run=True` runs the whole loop but never calls `speed_move` — the
     mount sits still while the log records everything. Use for rehearsal.
@@ -301,10 +313,12 @@ def track(
         sun_mount_frame = getattr(provider, "_mount_frame", None)
 
     # Measure initial position so cumulative-az tracker is anchored.
+    encoder_clock = EncoderClock()
     try:
-        alt0, az0_wrapped, _fw_t0 = measure_altaz_timed(
+        alt0, az0_wrapped, fw_t0 = measure_altaz_timed(
             cli, EarthLocation.from_geodetic(0, 0, 0)
         )
+        encoder_clock.observe(fw_t0, time.monotonic())
     except Exception as exc:
         _uninstall_sigint_handler(sigint_handler)
         return TrackResult(
@@ -322,6 +336,7 @@ def track(
             final_el_deg=0.0,
             errors=[f"initial measure_altaz_timed failed: {exc}"],
         )
+    persist_tracker = az_tracker is not None and not dry_run
     if az_tracker is None:
         az_tracker = CumulativeAzTracker()
     cur_cum_az = az_tracker.update(az0_wrapped)
@@ -352,14 +367,8 @@ def track(
         if slice_s > 0:
             stop_signal.wait(timeout=slice_s)
 
-    # Anchor the reference to the mount's current cumulative position. The
-    # provider's az_cum and el come from ECEF + identity-or-calibrated
-    # MountFrame — true topocentric values. The mount's encoder has an
-    # arbitrary power-on origin that doesn't share ECEF's datum. For tonight's
-    # identity-frame operation we don't know (or try to correct) the absolute
-    # offset — we just bias the reference so the mount only has to MOVE by
-    # the same deltas the trajectory moves. Tracking *shape* is correct;
-    # absolute sky-pointing is not (and is not a success criterion).
+    # Relative sessions follow deltas from the current pose. In absolute
+    # mode the frame defines both axes, except for the azimuth turn.
     try:
         t_anchor = max(time.time() + latency_s, prov_t0)
         ref_anchor = provider.sample(t_anchor)
@@ -380,8 +389,10 @@ def track(
             final_el_deg=cur_el,
             errors=[f"anchor sample failed: {exc}"],
         )
-    az_offset = cur_cum_az - ref_anchor.az_cum_deg
-    el_offset = cur_el - ref_anchor.el_deg
+    az_offset = reference_azimuth_offset(
+        ref_anchor.az_cum_deg, cur_cum_az, az0_wrapped, absolute_mode=absolute_mode
+    )
+    el_offset = 0.0 if absolute_mode else cur_el - ref_anchor.el_deg
 
     if position_logger is not None:
         position_logger.set_phase("stream_track")
@@ -389,6 +400,7 @@ def track(
             position_logger.mark_event(
                 "stream_anchor",
                 anchor_t=t_anchor,
+                absolute_mode=absolute_mode,
                 mount_cum_az=cur_cum_az,
                 mount_el=cur_el,
                 ref_az_cum=ref_anchor.az_cum_deg,
@@ -401,6 +413,8 @@ def track(
 
     az_errs: list[float] = []
     el_errs: list[float] = []
+    sky_errs: list[float] = []
+    previous_rate = 0.0
     sat_az = 0
     sat_el = 0
     ticks = 0
@@ -456,10 +470,11 @@ def track(
 
             # 1. Measure.
             try:
-                alt, az_wrapped, _fw_t = measure_altaz_timed(
+                alt, az_wrapped, fw_t = measure_altaz_timed(
                     cli,
                     EarthLocation.from_geodetic(0, 0, 0),
                 )
+                encoder_clock.observe(fw_t, time.monotonic())
             except Exception as exc:
                 errors.append(f"measure_altaz_timed failed: {exc}")
                 exit_reason = "mount_error"
@@ -468,7 +483,8 @@ def track(
             cur_el = alt
 
             # 2. Sample provider at latency-compensated time (+ user time offset).
-            t_query = time.time() + latency_s + off.time_offset_s
+            t_measured = time.time()
+            t_query = t_measured + latency_s + off.time_offset_s
             # Re-read the range every tick: a live provider's buffer grows
             # between ticks, so a range captured once before the loop would
             # spuriously trip end-of-track ~one extrapolation horizon after
@@ -476,19 +492,25 @@ def track(
             # extrapolation_s is honored, not silently defaulted.
             prov_t0, prov_t1 = provider.valid_range()
             horizon_s = getattr(provider, "extrapolation_s", 1.0)
-            if t_query > prov_t1 + horizon_s:
-                # Past the extrapolation horizon. For a finite/static provider
-                # this is the clean end of the recorded track. For a live
-                # provider whose buffer simply stopped advancing it is a
-                # stall — surface that instead of a false completion.
-                if getattr(provider, "is_live", False):
+            end = prov_t1 + horizon_s
+            if getattr(provider, "is_live", False):
+                # A negative trim must not disguise a stale source. Report
+                # an invalid operator trim separately from an actual stall.
+                if t_measured + latency_s > end:
                     exit_reason = "stall"
                     errors.append(
-                        f"live provider buffer stalled: t_query={t_query:.3f} past "
-                        f"tail={prov_t1:.3f} + horizon={horizon_s:.1f}s"
+                        f"live provider buffer stalled: age={t_measured - prov_t1:.3f}s "
+                        f"exceeds available prediction horizon ({horizon_s:.1f}s)"
                     )
-                else:
-                    exit_reason = "end_of_track"
+                    break
+                if not prov_t0 <= t_query <= end:
+                    exit_reason = "time_offset"
+                    errors.append(
+                        f"time trim {off.time_offset_s:+.2f}s outside live reference range"
+                    )
+                    break
+            elif t_query > end:
+                exit_reason = "end_of_track"
                 break
             try:
                 ref = provider.sample(t_query)
@@ -505,6 +527,26 @@ def track(
                     break
             else:
                 stale_streak = 0
+
+            # Sample the actual measurement time independently of lookahead
+            # and operator offsets. Stateful jog providers must not be sampled
+            # again, since every sample is a dispatch authorization.
+            sky_error = None
+            if (
+                (absolute_mode or getattr(provider, "is_live", False))
+                and sample_current is None
+                and t_measured >= prov_t0
+            ):
+                try:
+                    current = provider.sample(t_measured)
+                except ValueError:
+                    # The live window can roll while collecting diagnostics.
+                    current = None
+                if current is not None and not current.stale:
+                    sky_error = angular_separation_deg(
+                        az_wrapped, cur_el, current.az_cum_deg, current.el_deg
+                    )
+                    sky_errs.append(sky_error)
 
             # Update heading EWMA from the reference velocity, unless
             # |v| is too small to trust the direction.
@@ -539,7 +581,7 @@ def track(
             #    quantization (device.servo_core). 2-axis VECTOR form: per-axis
             #    clamp at v_max, magnitude via hypot, angle via the
             #    round((deg(atan2)+360)%360) convention, and NO fine-speed floor
-            #    (the streaming loop issues only speed>0 commands — see step 6).
+            #    (stop immediately when a nonzero command drops to zero).
             eff_ref_az = ref.az_cum_deg + az_offset + d_az
             eff_ref_el = ref.el_deg + el_offset + d_el
             err_az = eff_ref_az - cur_cum_az
@@ -575,30 +617,6 @@ def track(
             if diag.sat_el:
                 sat_el += 1
 
-            # A lost next tick lets this command run for its entire firmware
-            # lifetime. Check the quantized vector before each refresh.
-            if az_limits is not None:
-                travel = cmd.speed * cmd.dur_sec / SPEED_PER_DEG_PER_SEC
-                angle_rad = math.radians(cmd.angle)
-                end_az = cur_cum_az + travel * math.cos(angle_rad)
-                end_el = cur_el + travel * math.sin(angle_rad)
-                if not all(az_limits.contains_cum(az) for az in (cur_cum_az, end_az)):
-                    exit_reason = "cable_wrap"
-                    errors.append(
-                        f"cum_az={cur_cum_az:+.3f}° to {end_az:+.3f}° outside usable "
-                        f"[{az_limits.usable_ccw_cum_deg:+.1f}, {az_limits.usable_cw_cum_deg:+.1f}]"
-                    )
-                    break
-                if not all(
-                    az_limits.el_usable_down_deg <= el <= az_limits.el_usable_up_deg
-                    for el in (cur_el, end_el)
-                ):
-                    exit_reason = "elevation_limit"
-                    errors.append(
-                        f"elevation {cur_el:+.3f}° to {end_el:+.3f}° outside usable range"
-                    )
-                    break
-
             # 4b. Sun-avoidance runtime net. Coarse check on the
             #     reference sample's (az_cum, el) treated as sky — valid
             #     after rotation calibration, approximate otherwise.
@@ -614,7 +632,14 @@ def track(
             sun_az, sun_el = _sun_check_sky_azel(
                 sun_mount_frame, ref.az_cum_deg % 360.0, float(ref.el_deg)
             )
-            options = monitor_options(getattr(cli, "device", None))
+            try:
+                options = command_sun_options(
+                    getattr(cli, "device", None), sun_mount_frame
+                )
+            except Exception as exc:
+                exit_reason = "sun_avoidance"
+                errors.append(f"solar site unavailable: {exc}")
+                break
             sun_safe, sun_reason = _is_sun_safe(sun_az, sun_el, **options)
             if sun_safe:
                 if not (math.isfinite(eff_ref_az) and math.isfinite(eff_ref_el)):
@@ -627,7 +652,7 @@ def track(
                 else:
                     cmd_az, cmd_el = _sun_check_sky_azel(
                         sun_mount_frame,
-                        eff_ref_az % 360.0,
+                        (az_wrapped + err_az) % 360.0,
                         max(-90.0, min(90.0, float(eff_ref_el))),
                     )
                     sun_safe, sun_reason = _is_sun_safe(cmd_az, cmd_el, **options)
@@ -638,7 +663,24 @@ def track(
                 errors.append(sun_reason)
                 break
 
-            # 5. Firmware command (computed by servo_tick above).
+            # The target can be safe even when the held motor vector is
+            # unsafe. Check the actual command through expiry.
+            reason, message = check_command_path(
+                cur_cum_az,
+                cur_el,
+                cmd.angle,
+                cmd.speed,
+                cmd.dur_sec,
+                frame=sun_mount_frame,
+                encoder_az=az_wrapped,
+                options=options,
+                limits=az_limits,
+                el_min_deg=el_min_deg,
+                el_max_deg=el_max_deg,
+                age_s=time.monotonic() - tick_start,
+                previous_rate=previous_rate,
+                sun_checker=_is_sun_safe,
+            )
             speed = cmd.speed
             angle = cmd.angle
 
@@ -651,13 +693,25 @@ def track(
                 exit_reason = "jog_expired"
                 errors.append("Jog lease expired. Reload the page to resume motion.")
                 break
+            if reason:
+                exit_reason = reason
+                errors.append(message)
+                break
+            if time.monotonic() - tick_start > 2:
+                exit_reason = "mount_error"
+                errors.append("encoder reading expired during path check")
+                break
             if sample_current is not None and not sample_current():
                 # A key release or target change overtook this sample.
                 # Discard it and calculate from the new target immediately.
                 continue
-            if not dry_run and speed > 0:
+            if not dry_run and (speed or previous_rate):
                 try:
-                    speed_move(cli, speed, angle, TICK_CMD_DUR_S)
+                    if speed:
+                        speed_move(cli, speed, angle, TICK_CMD_DUR_S)
+                    else:
+                        stop_motion(cli, dur_sec=TICK_CMD_DUR_S)
+                    previous_rate = speed / SPEED_PER_DEG_PER_SEC
                 except SunSafetyLocked as exc:
                     # Monitor is running the jog; step out so the
                     # session's LiveTrackManager.stop() can tear us down.
@@ -674,6 +728,9 @@ def track(
                     ref_az_cum=eff_ref_az,
                     ref_el=eff_ref_el,
                     raw_ref_az_cum=ref.az_cum_deg,
+                    sky_error_deg=sky_error,
+                    acquisition_error_deg=sky_errs[0] if sky_errs else None,
+                    reference_age_s=t_measured - prov_t1,
                     raw_ref_el=ref.el_deg,
                     ref_v_az=ref.v_az_degs,
                     ref_v_el=ref.v_el_degs,
@@ -720,6 +777,7 @@ def track(
                             ref_stale=ref.stale,
                             anchor_az_deg=az_offset,
                             anchor_el_deg=el_offset,
+                            encoder_az_deg=az_wrapped,
                         )
                     )
                 except Exception:
@@ -743,11 +801,13 @@ def track(
                 errors.append(f"motor stop failed: {exc}")
                 if exit_reason in ("end_of_track", "stop_signal"):
                     exit_reason = "mount_error"
-        if az_tracker is not None:
+        if persist_tracker:
             try:
                 az_tracker.save()
-            except Exception:
-                pass
+            except Exception as exc:
+                errors.append(f"cable state save failed: {exc}")
+                if exit_reason in ("end_of_track", "stop_signal"):
+                    exit_reason = "mount_error"
         if position_logger is not None:
             try:
                 position_logger.set_phase("idle")
@@ -766,6 +826,7 @@ def track(
         cur_cum_az,
         cur_el,
         errors,
+        sky_errs,
     )
 
 
@@ -802,6 +863,7 @@ def _build_result(
     final_cum_az: float,
     final_el: float,
     errors: list[str],
+    sky_errs: list[float] | None = None,
 ) -> TrackResult:
     if az_errs:
         az_arr = np.asarray(az_errs, dtype=float)
@@ -827,6 +889,11 @@ def _build_result(
         final_cum_az_deg=final_cum_az,
         final_el_deg=final_el,
         errors=errors,
+        acquisition_error_deg=sky_errs[0] if sky_errs else None,
+        sky_err_rms=math.sqrt(sum(e * e for e in sky_errs) / len(sky_errs))
+        if sky_errs
+        else None,
+        sky_err_peak=max(sky_errs) if sky_errs else None,
     )
 
 

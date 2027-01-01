@@ -683,3 +683,35 @@ def test_session_run_loads_persisted_cable_wrap_state(monkeypatch, tmp_path):
     tracker = captured["az_tracker"]
     assert tracker is not None
     assert tracker.cum_az_deg == pytest.approx(300.0)
+
+
+def test_motion_refuses_failed_initial_encoder_read(monkeypatch, tmp_path):
+    from device import calibrate_motion as cm
+
+    _install_fake_cli(monkeypatch, FakeMountClient())
+
+    def failed_read(*args, **kwargs):
+        raise RuntimeError("missing encoder")
+
+    monkeypatch.setattr(cm, "measure_altaz_timed", failed_read)
+    monkeypatch.setattr(cm, "track", lambda *a, **kw: pytest.fail("untrusted start"))
+    session = CalibrateMotionSession(telescope_id=99, log_dir=tmp_path)
+    session._run()
+    assert session.status().phase == "error"
+    assert "missing encoder" in session.status().errors[-1]
+
+
+def test_target_change_invalidates_settled_history(tmp_path):
+    session = CalibrateMotionSession(telescope_id=99, log_dir=tmp_path, settled_ticks=2)
+    for change in (
+        lambda: session.nudge_target(0.1, 0),
+        lambda: session.set_target(1, 1),
+        lambda: session.set_jog(1, 0),
+    ):
+        session._err_history.extend([(0.0, 0.0)] * 2)
+        session._last_tick_at = time.monotonic() - 3.0
+        assert not session.is_settled()
+        session._last_tick_at = time.monotonic()
+        assert session.is_settled()
+        change()
+        assert not session.is_settled()

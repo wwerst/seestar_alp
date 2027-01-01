@@ -73,3 +73,5 @@ device/plant_limits.*.json*
 device/plant_limits_state.*.json*
 device/mount_calibration.json.owner
 device/plant_limits_state.json.owner
+
+device/plant_limits.json.owner

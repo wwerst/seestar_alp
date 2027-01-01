@@ -3207,6 +3207,14 @@ def test_slew_sync_stop_and_sound_paths(monkeypatch, seestar):
     monkeypatch.setattr(seestar, "send_message_param_sync", lambda _d: {"result": "ok"})
     assert seestar._sync_target([1.0, 2.0])["result"] == "ok"
 
+    # A raw goto stop also requires an independent mount-idle read.
+    monkeypatch.setattr(
+        seestar,
+        "send_message_param_sync",
+        lambda msg: {"result": {"mount": {"move_type": "none"}}}
+        if msg["method"] == "get_device_state"
+        else {"result": "ok"},
+    )
     assert seestar.stop_slew()["result"] == "ok"
     assert seestar.play_sound(3)["result"] == "ok"
     assert seestar.stop_stack()["result"] == "ok"

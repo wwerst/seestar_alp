@@ -170,6 +170,13 @@ def _http_value(dev, method, params):
     payload = {"method": method}
     if params is not None:
         payload["params"] = params
+    if method == "scope_speed_move":
+        # Compare worker traffic. Unreserved requests now undergo the manual
+        # jog guard and return its checked result instead of a firmware reply.
+        from device.motion_authority import MotionAuthority
+
+        dev._motion = MotionAuthority(TID)
+        payload["motion_session"] = dev._motion.claim()
     req = _Req("method_sync", payload)
     resp = _Resp()
     telescope.action().on_put(req, resp, devnum=TID)
@@ -477,3 +484,113 @@ def test_motion_acknowledgements_match_on_both_transports(reply, expected):
     assert motion_reply_ok(local.method_sync("scope_speed_move", params)) is expected
     http = _http_value(_CannedSeestar(reply), "scope_speed_move", params)
     assert motion_reply_ok(http) is expected
+
+
+@pytest.mark.parametrize("via_http", [True, False])
+def test_session_excludes_other_writers_and_rejects_delayed_commands(
+    via_http, monkeypatch
+):
+    from device.mount_client import motion_session
+    from device.seestar_device import Seestar
+    from device import sun_safety
+
+    dev = Seestar(logging.getLogger("session"), "localhost", 4700, "scope", TID, True)
+    dev.is_connected = True
+    telescope.seestar_dev[TID] = dev
+    monkeypatch.setattr(sun_safety, "sun_safety_is_locked_out", lambda tid: False)
+    monkeypatch.setattr(dev, "_radec_sun_safe", lambda *_: True)
+    monkeypatch.setattr(dev, "_move_scope_sun_safe", lambda *_: True)
+    sent = []
+
+    def send(payload):
+        assert "motion_session" not in payload
+        if dev._motion.allowed("jog", dev._motion.capture()):
+            sent.append(payload)
+            return {"result": 0}
+        return {"error": "refused"}
+
+    monkeypatch.setattr(dev, "send_message_param_sync", send)
+
+    def request(name, params):
+        response = _Resp()
+        telescope.action().on_put(_Req(name, dict(params)), response, devnum=TID)
+        return json.loads(response.text)
+
+    cli = AlpacaClient("localhost", 5555, TID) if via_http else InProcessMount(dev, TID)
+    monkeypatch.setattr(cli, "action", request, raising=False)
+    jog = {"angle": 0, "speed": 100, "dur_sec": 1}
+    with motion_session(cli):
+        op = cli._operation
+        with pytest.raises(RuntimeError):
+            with motion_session(InProcessMount(dev, TID)):
+                pytest.fail("competing writer admitted")
+        assert dev.start_scheduler({})["code"] != 0
+        assert not dev._slew_to_ra_dec([2, 3])
+        assert not dev.move_scope(0, 100, 1)
+        assert cli.method_sync("scope_speed_move", jog) == {"result": 0}
+        dev._motion.preempt()
+        assert cli.method_sync("scope_speed_move", jog) is None
+    with motion_session(InProcessMount(dev, TID)):
+        delayed = request(
+            "method_sync",
+            {"motion_session": op, "method": "scope_speed_move", "params": jog},
+        )
+        assert not delayed.get("Value")
+        assert not dev._motion.release(op)
+    assert sent == [{"method": "scope_speed_move", "params": jog}]
+
+
+def test_failed_async_send_is_not_reported_as_success():
+    from types import SimpleNamespace
+
+    dev = SimpleNamespace(send_message_param=lambda data: -1)
+    result = telescope._dispatch_method(
+        dev, {"method": "get_device_state"}, asynchronous=True
+    )
+    assert result["unconfirmed"] and "error" in result
+
+
+def test_session_timeout_and_late_stops(monkeypatch):
+    from device import motion_authority
+    from types import SimpleNamespace
+
+    clock = [0]
+    monkeypatch.setattr(
+        motion_authority, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    guard = motion_authority.MotionAuthority(TID)
+    op = guard.claim(remote=True)
+    with guard.operation(op):
+        old = guard.capture()
+        guard.preempt()
+        assert guard.allowed("stop", old)
+    clock[0] = 61
+    next_op = guard.claim()
+    assert not guard.allowed("stop", old)
+    assert not guard.release(op)
+    with pytest.raises(RuntimeError), guard.operation(op):
+        pytest.fail("stale worker renewed")
+    assert guard.release(next_op)
+    guard.note_velocity_write("stop", {"id": 1})
+    guard.note_velocity_write("jog", {"id": 2, "params": {"speed": 237, "dur_sec": 5}})
+    guard.stopped(1)
+    with pytest.raises(RuntimeError):
+        guard.claim()
+    guard.note_velocity_write("stop", {"id": 3})
+    guard.stopped(3)
+    assert guard.claim()
+
+
+def test_remote_release_survives_disconnect():
+    from device.motion_authority import MotionAuthority
+
+    dev = _CannedSeestar(None, connected=False)
+    dev._motion = MotionAuthority(TID)
+    op = dev._motion.claim(remote=True)
+    telescope.seestar_dev[TID] = dev
+    resp = _Resp()
+    telescope.action().on_put(
+        _Req("end_motion", {"motion_session": op}), resp, devnum=TID
+    )
+    assert json.loads(resp.text)["Value"] is True
+    assert dev._motion.claim()

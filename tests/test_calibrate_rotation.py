@@ -972,7 +972,9 @@ def test_nudge_loop_refuses_unsafe_nudge_without_moving(monkeypatch):
     )
     monkeypatch.setattr(cr, "_read_encoder", lambda cli: (20.0, 10.0))
     moves = []
-    monkeypatch.setattr(cr, "move_to_ff", lambda *a, **kw: moves.append(kw))
+    monkeypatch.setattr(
+        cr, "move_calibration_target", lambda *a, **kw: moves.append(kw)
+    )
     answers = iter(["h +5", "ok"])
     monkeypatch.setattr("builtins.input", lambda _p: next(answers))
 
@@ -988,3 +990,45 @@ def test_nudge_loop_refuses_unsafe_nudge_without_moving(monkeypatch):
     assert moves == [], "unsafe nudge must not command the mount"
     # 'ok' records the (unmoved) encoder.
     assert rec == (10.0, 20.0)
+
+
+def test_terrestrial_refraction_applied_before_tilt():
+    from device.rotation_calibration import _topo_to_mount_azel, predict_mount_azel
+
+    site = build_site(**DOCKWEILER)
+    lm = HYPERION_06_000301
+    az, el, slant = MountFrame.from_identity_enu(site).ecef_to_mount_azel(lm.ecef())
+    tilt = MountFrame.from_euler_deg(25, -8, 14, site=site)
+    expected = _topo_to_mount_azel(
+        az, el + terrestrial_refraction_deg(slant), tilt.topo_to_mount
+    )
+    pred = predict_mount_azel(25, -8, 14, site, lm)
+    assert pred[:2] == pytest.approx(expected, abs=1e-10)
+
+
+def test_yaw_only_commit_refuses_the_same_landmark_twice():
+    site = build_site(**DOCKWEILER)
+    pair = _synth_sighting(HYPERION_06_000301, site, 15, 0, 0)
+    with pytest.raises(ValueError, match="distinct"):
+        solve_rotation([pair, pair], site)
+
+
+def test_no_move_sighting_uses_actual_encoder(monkeypatch):
+    from scripts.trajectory import calibrate_rotation as cr
+
+    monkeypatch.setattr(cr, "_read_encoder", lambda cli: (10.0, -27.0))
+    monkeypatch.setattr("builtins.input", lambda _: "ok")
+    assert cr._nudge_loop(object(), 42, 45, dry_run=False, no_move=True) == (
+        -27.0,
+        10.0,
+    )
+
+
+def test_cli_sighting_roundtrip(tmp_path):
+    from scripts.trajectory import calibrate_rotation as cr
+
+    site = build_site(**DOCKWEILER)
+    records = [_synth_sighting(HYPERION_06_000301, site, 10, 0, 0)]
+    path = tmp_path / "session.json"
+    path.write_text(cr._sightings_to_json(records))
+    assert cr._sightings_from_json(path) == records

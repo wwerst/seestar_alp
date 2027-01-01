@@ -239,3 +239,44 @@ def test_azimuth_limits_save_is_atomic_under_simulated_crash(tmp_path, monkeypat
     monkeypatch.undo()
     survived = json.loads(open(path, "r", encoding="utf-8").read())
     assert survived == baseline
+
+
+@pytest.mark.parametrize("saved", [None, (200, -160), (203, -157)])
+def test_managed_restore_preserves_all_possible_turns(saved, tmp_path, monkeypatch):
+    state = tmp_path / "scope.json"
+    monkeypatch.setattr("device.scope_state.scope_path", lambda *_: state)
+    if saved:
+        previous = CumulativeAzTracker()
+        previous.reset(*saved)
+        previous.save(state)
+    limits = AzimuthLimits(-450, 450)
+    tracker = CumulativeAzTracker.for_telescope(1, -157, limits=limits)
+    usable = tracker.effective_limits(limits)
+    # Either -157 or +203 is physically plausible. A +250 move is unsafe
+    # from +203 even if the tracker anchored to -157. A -300 move would
+    # cross the other limit if actually at -157. A small move is fine.
+    pos = tracker.cum_az_deg
+    assert not usable.contains_cum(pos + 250)
+    assert not usable.contains_cum(pos - 300)
+    assert usable.contains_cum(pos + 20)
+    tracker.update(-137)
+    assert tracker.effective_limits(limits) == usable
+    tracker.save()
+    restored = CumulativeAzTracker.for_telescope(1, -137, limits=limits)
+    assert not restored.effective_limits(limits).contains_cum(pos + 250)
+    tracker.reset()
+    assert tracker.effective_limits(limits) is limits
+
+
+def test_unknown_turn_at_padding_needs_rehome(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "device.scope_state.scope_path", lambda *_: tmp_path / "missing"
+    )
+    limits = AzimuthLimits(-450, 450)
+    tracker = CumulativeAzTracker.for_telescope(1, 80, limits=limits)
+    with pytest.raises(ValueError, match="Re-home"):
+        tracker.effective_limits(limits)
+    with pytest.raises(ValueError, match="encoder"):
+        CumulativeAzTracker.for_telescope(1, limits=limits)
+    with pytest.raises(ValueError, match="encoder"):
+        CumulativeAzTracker.for_telescope(1, float("nan"), limits=limits)

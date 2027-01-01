@@ -3088,7 +3088,7 @@ def _patch_live_tracker_manager(monkeypatch, start_impl):
         def start(self, session):
             start_impl(session)
 
-    monkeypatch.setattr(lt, "get_catalog", lambda: _Catalog())
+    monkeypatch.setattr(lt, "get_catalog", lambda tid: _Catalog())
     monkeypatch.setattr(lt, "load_session_mount_frame", lambda tid: object())
     monkeypatch.setattr(lt, "get_manager", lambda: _Manager())
     monkeypatch.setattr(lt, "LiveTrackSession", lambda **kw: object())
@@ -6046,3 +6046,64 @@ def test_auth_status_transition_warning_then_204(monkeypatch):
     assert second.status_code == 204
     assert second.headers.get("hx-reswap") == "none"
     assert second.text == ""
+
+
+def test_night_auto_uses_tracked_goto_and_device_solar_options(monkeypatch):
+    from types import SimpleNamespace
+    from device import sun_safety as ss
+    from device.calibrate_motion import get_calibrate_motion_manager
+
+    calls = []
+    dev = SimpleNamespace(
+        site_altaz_frame=None,
+        _slew_to_ra_dec=lambda coords, **opts: calls.append((coords, opts)) or True,
+    )
+    monkeypatch.setattr(front_app.telescope, "seestar_dev", {2: dev})
+    monkeypatch.setattr(get_calibrate_motion_manager(), "get", lambda _: None)
+    monkeypatch.setattr(
+        ss, "scope_site", lambda tid, frame: SimpleNamespace(lat_deg=35, lon_deg=-118)
+    )
+    monkeypatch.setattr(
+        ss, "is_sun_safe", lambda az, el, **k: (k["lon_deg"] == -118, "")
+    )
+    monkeypatch.setattr(front_app, "_azel_to_radec_for_telescope", lambda *a: (1.5, 30))
+    slew = front_app._make_nighttime_auto_slew_func(2, 12)
+    assert slew(10, 60)
+    assert calls == [([1.5, 30], {"timeout_s": 12})]
+    monkeypatch.setattr(ss, "is_sun_safe", lambda *a, **k: (False, "near Sun"))
+    assert not slew(10, 60)
+    assert len(calls) == 1
+
+
+def test_horizontal_handoff_matches_jnow_preflight(monkeypatch):
+    from device import scope_state
+    from scripts.trajectory.observer import build_site
+    from astropy.coordinates import EarthLocation, AltAz, FK5, SkyCoord
+    from astropy.time import Time
+    from astropy.utils import iers
+    import astropy.units as u
+
+    site = build_site(35, -118, 321)
+    monkeypatch.setattr(scope_state, "observer_site", lambda tid: site)
+    instant = Time("2026-06-21T12:00:00")
+    with iers.conf.set_temp("auto_download", False):
+        ra, dec = front_app._azel_to_radec_for_telescope(90, 45, 1, t_unix=instant.unix)
+        result = SkyCoord(
+            ra=ra * u.hourangle, dec=dec * u.deg, frame=FK5(equinox=instant)
+        ).transform_to(
+            AltAz(obstime=instant, location=EarthLocation.from_geodetic(-118, 35, 321))
+        )
+    assert abs(result.alt.deg - 45) < 1e-7 and abs(result.az.deg - 90) < 1e-7
+
+
+def test_remote_joystick_reports_unconfirmed_stop_without_local_device(monkeypatch):
+    monkeypatch.setattr(front_app.telescope, "seestar_dev", {})
+    monkeypatch.setattr(front_app, "_sun_safety_jog_in_progress_for", lambda tid: False)
+    monkeypatch.setattr(front_app, "do_action_device", lambda *a: None)
+    resp = _DummyJSONResp()
+    front_app.TelescopePositionResource().on_post(
+        _DummyJSONReq(body={"distance": 0, "force": 0, "angle": 0}),
+        resp,
+        telescope_id=0,
+    )
+    assert "stop unconfirmed" in resp.text

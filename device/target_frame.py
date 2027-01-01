@@ -26,7 +26,8 @@ time stamp tags the sample but is not fed back into this transform.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +37,24 @@ from scripts.trajectory.observer import (
     ObserverSite,
     build_site,
 )
+
+
+def mount_rotation(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
+    """Map ENU column vectors to encoder axes using Ry(roll) Rx(pitch) Rz(yaw)."""
+    cy, sy = np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))
+    cp, sp = np.cos(np.radians(pitch_deg)), np.sin(np.radians(pitch_deg))
+    cr, sr = np.cos(np.radians(roll_deg)), np.sin(np.radians(roll_deg))
+    # Explicit float64: rotation matrices end up in matmul against
+    # ECEF vectors where 1 m precision at Earth-radius scale needs
+    # ~1e-7 relative precision — well beyond float32's mantissa.
+    r_yaw = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    r_pitch = np.array(
+        [[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float64
+    )
+    r_roll = np.array(
+        [[cr, 0.0, sr], [0.0, 1.0, 0.0], [-sr, 0.0, cr]], dtype=np.float64
+    )
+    return r_roll @ r_pitch @ r_yaw
 
 
 @dataclass(frozen=True)
@@ -52,6 +71,17 @@ class MountFrame:
     origin_offset_ecef_m: np.ndarray = field(
         default_factory=lambda: np.zeros(3, dtype=np.float64)
     )
+
+    calibrated: bool = False
+    # Populated only for a managed session. Pure geometry and offline replay
+    # remain independent of telescope configuration and filesystem state.
+    verify_session: Callable[[], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def check_current(self) -> None:
+        if self.verify_session is not None:
+            self.verify_session()
 
     @classmethod
     def from_identity_enu(cls, site: ObserverSite | None = None) -> "MountFrame":
@@ -94,6 +124,15 @@ class MountFrame:
         p = Path(path)
         with p.open("r", encoding="utf-8") as f:
             cal = json.load(f)
+        return cls.from_calibration_data(cal, site=site)
+
+    @classmethod
+    def from_calibration_data(
+        cls, cal: dict, site: ObserverSite | None = None
+    ) -> "MountFrame":
+        """Build from the same JSON snapshot used to validate the observer."""
+        if not isinstance(cal, dict):
+            raise ValueError("expected calibration object")
         yaw_offset = float(cal["yaw_offset_deg"])
         pitch_offset = float(cal.get("pitch_offset_deg", 0.0))
         roll_offset = float(cal.get("roll_offset_deg", 0.0))
@@ -103,6 +142,10 @@ class MountFrame:
             if off is not None
             else np.zeros(3, dtype=np.float64)
         )
+        if not np.all(np.isfinite([yaw_offset, pitch_offset, roll_offset])):
+            raise ValueError("calibration angles must be finite")
+        if origin_offset.shape != (3,) or not np.all(np.isfinite(origin_offset)):
+            raise ValueError("calibration origin must be three finite ECEF coordinates")
         if site is None:
             obs = cal.get("observer")
             if isinstance(obs, dict) and {"lat_deg", "lon_deg", "alt_m"} <= obs.keys():
@@ -111,13 +154,14 @@ class MountFrame:
                     lon_deg=float(obs["lon_deg"]),
                     alt_m=float(obs["alt_m"]),
                 )
-        return cls.from_euler_deg(
+        frame = cls.from_euler_deg(
             yaw_deg=yaw_offset,
             pitch_deg=pitch_offset,
             roll_deg=roll_offset,
             site=site,
             origin_offset_ecef_m=origin_offset,
         )
+        return replace(frame, calibrated=True)
 
     @classmethod
     def from_euler_deg(
@@ -130,33 +174,15 @@ class MountFrame:
     ) -> "MountFrame":
         """Build a mount frame from Euler angles of the mount in ENU.
 
-        Convention: rotations applied intrinsically in the order yaw
-        (about local up, +CCW seen from above), then pitch (about the
-        new east axis, +tips up), then roll (about the new north axis,
-        +tilts the east side down). Used by later calibration code; for
-        now it is exposed mostly so tests can exercise non-identity
-        frames.
+        Apply yaw around up, pitch around east, then roll around north
+        using fixed axes. Positive yaw reduces compass azimuth. Positive
+        pitch raises north, while positive roll lowers east.
         """
         if site is None:
             site = build_site()
-        cy, sy = np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))
-        cp, sp = np.cos(np.radians(pitch_deg)), np.sin(np.radians(pitch_deg))
-        cr, sr = np.cos(np.radians(roll_deg)), np.sin(np.radians(roll_deg))
-        # Explicit float64: rotation matrices end up in matmul against
-        # ECEF vectors where 1 m precision at Earth-radius scale needs
-        # ~1e-7 relative precision — well beyond float32's mantissa.
-        r_yaw = np.array(
-            [[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
-        )
-        r_pitch = np.array(
-            [[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float64
-        )
-        r_roll = np.array(
-            [[cr, 0.0, sr], [0.0, 1.0, 0.0], [-sr, 0.0, cr]], dtype=np.float64
-        )
         return cls(
             site=site,
-            topo_to_mount=r_roll @ r_pitch @ r_yaw,
+            topo_to_mount=mount_rotation(yaw_deg, pitch_deg, roll_deg),
             origin_offset_ecef_m=(
                 np.zeros(3, dtype=np.float64)
                 if origin_offset_ecef_m is None
@@ -223,7 +249,7 @@ class MountFrame:
 
         - `az_cum` is unwrapped (monotonic through ±180° crossings), in degrees.
         - `v_*` are °/s via central differences, smoothed by a 3-sample box
-          filter. Same convention replay.py already uses.
+          filter normalized to the samples available at both ends.
         - `a_*` are °/s² via central differences on the smoothed rates +
           the same 3-sample smoothing.
         - `slant` is in metres.
@@ -235,6 +261,8 @@ class MountFrame:
             raise ValueError(f"t_unix must be 1-D, got shape {t.shape}")
         if len(t) < 4:
             raise ValueError(f"need ≥4 samples for v/a derivation; got {len(t)}")
+        if not np.all(np.isfinite(t)) or not np.all(np.diff(t) > 0):
+            raise ValueError("trajectory times must be finite and strictly increasing")
         az_wrapped, el, slant = self.ecef_array_to_mount(ecef_xyz)
         # Guard at the ingestion boundary: the canonical device.geometry
         # unwrap_az_series raises ValueError on any non-finite az (produced
@@ -261,12 +289,14 @@ class MountFrame:
 def _smoothed_derivative(x: np.ndarray, t: np.ndarray) -> np.ndarray:
     """Central differences + 3-sample moving-average smoothing.
 
-    Matches the convention already in use by scripts/trajectory/replay.py so
-    the Phase 5 provider produces identical numbers on shared fixtures.
-    Non-uniform `t` is handled correctly by `np.gradient`.
+    Non-uniform `t` is handled by `np.gradient`. Divide the end windows
+    by two, not three. Zero padding underestimates the latest rate by a
+    third even in straight, constant-rate motion.
     """
     d = np.gradient(x, t)
     if d.size >= 3:
-        kernel = np.ones(3) / 3.0
-        d = np.convolve(d, kernel, mode="same")
+        filtered = np.convolve(d, np.ones(3) / 3.0, mode="same")
+        filtered[0] = (d[0] + d[1]) / 2
+        filtered[-1] = (d[-2] + d[-1]) / 2
+        return filtered
     return d

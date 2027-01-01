@@ -85,7 +85,19 @@ def _install_fakes(monkeypatch, cli: _FakeCli, *, neutralise_sun=False):
     the wall-clock places the sun there.
     """
     import device.rotation_calibration as rc
+    from device.plant_limits import AzimuthLimits, CumulativeAzTracker
 
+    # The fake has a known home and doesn't use the developer's hardware state.
+    monkeypatch.setattr(
+        AzimuthLimits, "for_telescope", lambda tid: AzimuthLimits(-450, 450)
+    )
+
+    def home(tid, wrapped, *, limits):
+        tracker = CumulativeAzTracker()
+        tracker.reset(wrapped, wrapped)
+        return tracker
+
+    monkeypatch.setattr(CumulativeAzTracker, "for_telescope", home)
     # Patch the factory the session acquires its client through. Patching
     # here (rather than the AlpacaClient fallback) keeps the stub in force
     # regardless of whether a live Seestar object is registered in
@@ -106,7 +118,15 @@ def _install_fakes(monkeypatch, cli: _FakeCli, *, neutralise_sun=False):
         tag="",
         arrive_tolerance_deg=0.3,
         stop_signal=None,
+        az_limits,
+        az_tracker,
+        el_min_deg,
+        el_max_deg,
+        mount_frame,
     ):
+        assert az_limits.contains_cum(az_tracker.cum_az_deg)
+        assert el_min_deg <= target_el_deg <= el_max_deg
+        assert mount_frame is not None
         # Teleport the fake mount to the requested target, mimicking
         # perfect convergence.
         client.encoder_az = float(target_az_deg)
@@ -1366,3 +1386,157 @@ def test_failed_daytime_stop_surfaces_in_status(monkeypatch, tmp_path):
     session._run()
     assert session.status().phase == "error"
     assert any("203" in error for error in session.status().errors)
+
+
+def test_sight_invalidates_cached_encoder_after_failed_poll(monkeypatch, tmp_path):
+    site = _site()
+    cli = _FakeCli()
+    _install_fakes(monkeypatch, cli, neutralise_sun=True)
+    session = CalibrationSession(
+        1, _targets(site), site, out_path=tmp_path / "cal.json"
+    )
+    session._poll_encoder_nonfatal(cli)
+    assert session.status().encoder_az_deg == 0.0
+    monkeypatch.setattr(session, "_read_encoder_nonfatal", lambda cli: (None, None))
+    session._on_sight(cli)
+    status = session.status()
+    assert status.encoder_az_deg is None and status.encoder_el_deg is None
+    assert not session._sightings
+    assert status.target_idx == 0
+    assert "fresh encoder" in status.errors[-1]
+
+
+def test_failed_daytime_refit_cannot_promote_previous_fit(monkeypatch, tmp_path):
+    site = _site()
+    cli = _FakeCli()
+    rc = _install_fakes(monkeypatch, cli, neutralise_sun=True)
+    out = tmp_path / "cal.json"
+    out.write_text("known-good")
+    session = CalibrationSession(1, _targets(site), site, out_path=out, dry_run=True)
+    session._slew_to_target(cli, 0)
+    session._on_sight(cli)
+    assert session.status().solution is not None
+
+    def broken(*args, **kwargs):
+        assert session.status().solution is None
+        raise ValueError("failed fit")
+
+    monkeypatch.setattr(rc, "solve_rotation", broken)
+    session._on_sight(cli)
+    assert session.status().solution is None
+    session._on_commit()
+    assert "latest sightings" in session.status().errors[-1]
+    assert out.read_text() == "known-good"
+
+
+@pytest.mark.parametrize("converged,miss", [(False, 0), (True, 1)])
+def test_failed_arrival_aborts_direct_calibration(
+    monkeypatch, tmp_path, converged, miss
+):
+    from device import velocity_controller as vc
+
+    site = _site()
+    cli = _FakeCli()
+    _install_fakes(monkeypatch, cli, neutralise_sun=True)
+    calls = []
+
+    def missed_move(client, **kwargs):
+        calls.append(kwargs)
+        return (
+            kwargs["target_el_deg"] + miss,
+            kwargs["target_az_deg"],
+            {"converged": converged},
+        )
+
+    monkeypatch.setattr(vc, "move_to_ff", missed_move)
+    session = CalibrationSession(
+        8, _targets(site), site, out_path=tmp_path / "cal.json"
+    )
+    session._run()
+    assert session.status().phase == "error"
+    assert "did not converge" in session.status().errors[-1]
+    assert not session._sightings
+    assert len(calls) == 1
+    assert not session.out_path.exists()
+
+
+def test_direct_nudge_checks_new_pose_and_scoped_limits(monkeypatch, tmp_path):
+    from device import velocity_controller as vc
+    from device.plant_limits import AzimuthLimits
+
+    site = _site()
+    cli = _FakeCli()
+    _install_fakes(monkeypatch, cli, neutralise_sun=True)
+    session = CalibrationSession(
+        8, _targets(site), site, out_path=tmp_path / "cal.json"
+    )
+    session._encoder_el = session._target_el = 30
+    session._encoder_az = session._target_az = 10
+    cli.encoder_az, cli.encoder_el = 11, 30.25
+
+    seen = []
+
+    def limits(tid):
+        seen.append(tid)
+        return AzimuthLimits(-450, 450, el_usable_up_deg=31)
+
+    monkeypatch.setattr(AzimuthLimits, "for_telescope", limits)
+    original = vc.move_to_ff
+    calls = []
+
+    def capture(client, **kwargs):
+        calls.append(kwargs)
+        return original(client, **kwargs)
+
+    monkeypatch.setattr(vc, "move_to_ff", capture)
+    session._on_nudge(cli, 0.5, 0)
+    assert calls[0]["cur_az_deg"] == 11
+    assert calls[0]["cur_el_deg"] == 30.25
+    assert calls[0]["el_max_deg"] == 31
+    assert seen == [8]
+    session._on_nudge(cli, 0, 2)
+    assert session.status().phase == "error"
+    assert len(calls) == 1
+
+
+def test_delegate_owns_setup_and_cleanup_without_direct_fallback(monkeypatch, tmp_path):
+    site = _site()
+    cli = _FakeCli()
+    _install_fakes(monkeypatch, cli, neutralise_sun=True)
+    fake = _FakeMotionDelegate(0, 0, cli)
+    session = CalibrationSession(
+        8, _targets(site), site, out_path=tmp_path / "cal.json"
+    )
+    monkeypatch.setattr(session, "_motion_delegate", lambda: fake)
+    monkeypatch.setattr(
+        "device.velocity_controller.ensure_scenery_mode",
+        lambda *a, **kw: pytest.fail("direct setup"),
+    )
+    session.start()
+    try:
+        _wait_for_phase(session, "nudging")
+        monkeypatch.setattr(session, "_motion_delegate", lambda: None)
+        session.nudge(0.1, 0)
+        _wait_for_phase(session, "error")
+        assert "session ended" in session.status().errors[-1]
+    finally:
+        session.stop()
+    assert not any(method == "scope_speed_move" for method, _ in cli.calls)
+
+
+def test_pre_slew_timeout_stops_delegate(monkeypatch, tmp_path):
+    site = _site()
+    cli = _FakeCli()
+    _install_fakes(monkeypatch, cli, neutralise_sun=True)
+    fake = _FakeMotionDelegate(0, 0, cli)
+    stopped = []
+    fake.stop = lambda: stopped.append(True)
+    session = CalibrationSession(
+        8, _targets(site), site, out_path=tmp_path / "cal.json"
+    )
+    session.DELEGATE_SETTLE_WAIT_S = 0
+    monkeypatch.setattr(session, "_motion_delegate", lambda: fake)
+    session._run()
+    assert stopped == [True]
+    assert session.status().phase == "error"
+    assert "did not settle" in session.status().errors[-1]

@@ -20,6 +20,7 @@ from typing import Protocol, runtime_checkable
 import numpy as np
 from scipy.interpolate import CubicSpline
 
+from device.geometry import wrap_pm180
 from device.target_frame import MountFrame
 
 
@@ -67,6 +68,48 @@ class ReferenceProvider(Protocol):
     def valid_range(self) -> tuple[float, float]:
         """Return (t_start_unix, t_end_unix) covered by the provider."""
         ...
+
+
+def reference_azimuth_offset(
+    reference_az: float,
+    cur_cum_az: float,
+    encoder_az: float,
+    *,
+    absolute_mode: bool,
+) -> float:
+    """Map provider azimuth onto the cable datum used for feedback.
+
+    After homing, the encoder at cumulative zero can have a nonzero
+    offset. An absolute track must close only the physical pointing error.
+    """
+    delta = wrap_pm180(reference_az - encoder_az) if absolute_mode else 0.0
+    return cur_cum_az + delta - reference_az
+
+
+def starting_cumulative_azimuth(
+    provider: ReferenceProvider,
+    cur_cum_az: float,
+    query_time: float,
+    *,
+    absolute_mode: bool,
+    encoder_az: float | None = None,
+) -> float:
+    """Map the first reference point to the encoder turn used at engagement.
+
+    The preflight walk begins at the first provider time. Engagement can be
+    much later, so use the actual engagement sample to choose the offset.
+    """
+    start, _ = provider.valid_range()
+    reference = provider.sample(max(query_time, start))
+    if reference.stale:
+        raise ValueError("stale reference at engagement")
+    shift = reference_azimuth_offset(
+        reference.az_cum_deg,
+        cur_cum_az,
+        cur_cum_az if encoder_az is None else encoder_az,
+        absolute_mode=absolute_mode,
+    )
+    return provider.sample(start).az_cum_deg + shift
 
 
 class JsonlECEFProvider:

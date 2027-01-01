@@ -122,6 +122,13 @@ log_events_in_info = true
 
 [[seestars]]
 name = "Seestar Alpha"
+# Optional stable identity and per-device observer (degrees east, metres).
+#state_id = "alpha"
+#init_lat = 35.0
+#init_long = -118.0
+#init_alt = 10.0
+# Only enable if the shared plant_limits.json was verified for this mount.
+#use_shared_limits = true
 # ip_address should not have to be changed unless you have more than 1 seestar
 ip_address = "seestar.local"
 device_num = 1

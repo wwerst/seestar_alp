@@ -44,12 +44,42 @@ skip HTTP logging and the `action_*` user hooks. To restore HTTP, set
 the session. Other endpoints always use HTTP. Both paths use the same
 `servo_tick` control math. The transport change leaves the tick rate unchanged.
 
+A worker first reserves a single device. HTTP workers use `begin_motion`
+and `end_motion` and include the returned `motion_session` in each
+`method_sync` envelope. Upgrade the server and worker together. An older
+server that cannot grant a reservation will refuse a new worker. Stop the
+current owner before switching between tracking, calibration, a schedule
+and a manual goto. HTTP reservations expire after 60 seconds without
+session traffic. If a client dies, confirm the mount is stationary before
+taking over. A raw goto that could not be stopped blocks new operations.
+After checking the hardware, retry the stop to confirm firmware idle.
+
+**If a schedule reports an unconfirmed stop**, check the actual firmware
+view and issue a checked stack stop before restarting. A missing start reply
+triggers a fresh view-state read. The driver retries an explicit rejection,
+but will not replay an ambiguous restart and erase a running stack.
+
 **Sun-safety watchdog.** Each telescope has an independent monitor. When
 the Sun is above the activation threshold the monitor reads the encoder
 on the local device and rotates the Sun into that mount's calibrated frame.
 A missing calibration, invalid site, invalid reading or expired observation
 blocks new movement. Loss of a previously valid reading triggers a stop.
 Zero-speed stops remain available except during a bounded emergency jog.
+
+A planned move must advance on a valid clock and finish within a separate
+monotonic deadline. Streaming explicitly stops on a transition to zero.
+Before a velocity refresh, the controller projects the quantized command
+through the requested hold and a braking allowance. It checks joint travel
+and solar clearance, including the previous velocity and encoder age.
+A blocked move may now stop earlier than an older installation.
+
+The model assumes 1% rate uncertainty, a 0.35 s braking allowance and
+0.005°/s of solar motion. It rejects readings older than two seconds.
+**These assumptions require validation for each firmware and mount.**
+Do not rely on them for unattended or daylight work. Use a protected test
+setup well away from the Sun and simulate hazards. Verify actual hold expiry,
+stopping distance, diagonal speed clamping, angle 360° and loss of telemetry.
+A firmware goto exposes the destination but does not expose its full path.
 
 On a trip the device invalidates outstanding commands, cancels its schedule,
 requests an active goto stop and checks the entire predicted escape against
@@ -95,14 +125,31 @@ address identifies the mount. A reassigned IP can associate data with the
 wrong hardware. Changing the identifier creates a new namespace. Back up
 the prior files and verify the cable datum after a power cycle.
 
+Device-list changes are saved for the next process start. The running service
+keeps the original device numbering, identities and per-device settings.
+Stop sessions before restarting. Set `init_lat`, `init_long` and `init_alt`
+for each site in degrees north, degrees east and metres respectively.
+After relocation or remounting, collect a new calibration. A change of
+observer or calibration during tracking invalidates the session.
+
 The web service keys `mount_calibration.<key>.json` and
-`plant_limits_state.<key>.json` by this identity. An optional
-`plant_limits.<key>.json` overrides the installation limits. To print the
+`plant_limits_state.<key>.json` by this identity. Supply verified
+`plant_limits.<key>.json` for each mount. Only set
+`use_shared_limits = true` for a mount whose travel has independently
+been verified against the installation limits in `plant_limits.json`.
+Missing or invalid required travel data blocks motion. To print the
 key for device 1 from the project root, run
 `python -c "from device.scope_state import scope_key; print(scope_key(1))"`.
 An existing single-device legacy file stays in use with a sibling `.owner`
 marker. With multiple telescopes the service leaves unmarked legacy data
 unassigned. Verify the physical mount before migrating any file.
+
+A wrapped reading cannot establish the number of cable turns after a reboot.
+The controller uses travel common to all physically possible initial turns.
+For example, with ±450° hard stops and 15° padding, a wrapped zero could
+be −360°, 0° or +360°. Only ±75° is common to all three. If the controller
+reports an ambiguous position near a stop, verify the physical cable datum
+and re-home. Deleting the state file does not establish a known turn.
 
 The `[sun_avoidance]` section tunes the guard (all optional):
 `enabled`, `min_separation_deg` (default 30°), `alt_threshold_deg`
@@ -135,12 +182,15 @@ accepted by firmware can run for the rest of its one-second lifetime.
 4. Sight each landmark by clicking it in the live view crosshair
    (`<img id="cal-vid">`), which streams from the imaging server.
 
-**Why ≥3 sightings.** The mount rotation is a full 3-DOF (yaw / pitch / roll)
-solve. With one or two sightings roll is unobservable, so the fit auto-degrades
-to yaw-only; a stable 3-DOF solution needs at least
-`MIN_SIGHTINGS_FOR_3DOF = 3` sightings from different directions
-(`device/rotation_calibration.py`). Give it three or more well-separated
-landmarks.
+**Choosing sightings.** Collect at least three directions spread over both
+axes. One or two observations use yaw only with seeded tilt. The full fit
+uses a rigid rotation of unit vectors. The solver checks angular diversity
+both on the complete set and after omitting each ray. For a pair of rays
+the conditioning threshold corresponds to 5° of separation, including
+distance from antipodal alignment. Each omitted direction must be predicted
+within 1° before promotion. These are conservative software defaults.
+A low axis RMS alone cannot establish that a fit is useful. Investigate
+outliers, reacquire stale observations and confirm on an independent target.
 
 ---
 
@@ -159,7 +209,13 @@ solve fields:
   which matters increasingly below ~60° elevation. The auto-runner keeps
   sightings above `MIN_SIGHTING_ALTITUDE_DEG = 10°`.
 - Press **`📷 Capture sighting`** (`#cal-night-capture`) to add
-  points manually.
+  points manually. Wait for the mount to settle. A live capture requires
+  confirmed idle and a new encoder reading. Existing images require
+  encoder coordinates recorded with the image.
+- Automatic and visibility slews share tracked `ScopeGoto` handling. The
+  application hands off RA hours and declination degrees in FK5 of date,
+  matching its numeric preflight convention. Check the firmware convention
+  using a known field. After a timeout, verify idle before retrying.
 
 ---
 
@@ -175,7 +231,22 @@ Route: **`/{telescope_id}/live_tracker`** (e.g. `/1/live_tracker`).
 - **Cached** — pre-recorded trajectories from `data/trajectories/*.jsonl`.
 
 Filter by callsign/id, click a target, then **`Start track`**. Toggles:
-**`auto-slew`** (drive the mount vs. compute-only) and **`dry-run`**.
+**`auto-slew`** (acquire the target first) and **`dry-run`** (compute only).
+Disabling auto-slew alone still permits motor commands.
+
+With a calibrated automatic acquisition the tracker estimates arrival time
+from the planned motion and aligns only whole azimuth turns. Manual acquisition
+keeps its initial pointing offset. The trajectory CLI defaults to relative
+tracking and offers `--absolute` with a valid calibration. The status API
+reports `absolute_mode`, initial `acquisition_error_deg`, `sky_err_rms`
+and `sky_err_peak` when available. These angles compare encoders with the
+reference. Verify actual image centering independently.
+
+Live prediction uses time-aware terminal slopes and zero acceleration during
+constant-rate extrapolation. Time trim must fit the available prediction
+window. An out-of-range offset and an expired feed require different fixes.
+Keep the merged gain settings (τ = 0.348 s, Kp = 0.5 s⁻¹) until recorded
+telemetry can separate observer, transport and actuator lag.
 
 **Offsets** (fine-aim while tracking; all live sliders that POST to
 `/api/{id}/live_tracker/offsets`):

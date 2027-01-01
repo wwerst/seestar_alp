@@ -19,8 +19,8 @@ from device.target_frame import MountFrame
 @pytest.fixture
 def scopes(monkeypatch):
     devices = [
-        dict(device_num=1, ip_address="alpha.local"),
-        dict(device_num=2, ip_address="beta.local"),
+        dict(device_num=1, use_shared_limits=True, ip_address="alpha.local"),
+        dict(device_num=2, use_shared_limits=True, ip_address="beta.local"),
     ]
     monkeypatch.setattr(Config, "seestars", devices)
     monkeypatch.setattr(Config, "sun_avoidance_enabled", True)
@@ -304,3 +304,73 @@ def test_unsaved_tracker_does_not_grant_azimuth_authority(scopes):
     tracker = CumulativeAzTracker.for_telescope(1)
     tracker.save()
     assert live_tracker_service._travel(1, 0)["cumulative_az_deg"] is None
+
+
+def test_scoped_limits_require_explicit_owner(scopes, tmp_path):
+    from device.scope_state import limits_path, scope_key
+
+    for scope in scopes:
+        scope.pop("use_shared_limits")
+    shared = tmp_path / "plant_limits.json"
+    shared.write_text("{}")
+    with pytest.raises(ValueError, match="Missing travel limits"):
+        limits_path(shared, 1)
+    scopes[0]["use_shared_limits"] = True
+    assert limits_path(shared, 1) == shared
+    own = shared.with_stem(f"plant_limits.{scope_key(1)}")
+    own.write_text("{}")
+    assert limits_path(shared, 1) == own
+    with pytest.raises(ValueError, match="Missing travel limits"):
+        limits_path(shared, 2)
+
+
+def test_observer_uses_runtime_site_without_cross_mount_leak(scopes, monkeypatch):
+    from device.scope_state import observer_site
+    from device import telescope
+    from astropy.coordinates import EarthLocation
+
+    frame = EarthLocation.from_geodetic(-117, 47, 234)
+    monkeypatch.setattr(
+        telescope, "seestar_dev", {1: SimpleNamespace(site_altaz_frame=frame)}
+    )
+    scopes[1].update(init_lat=46, init_long=-116, init_alt=456)
+    assert observer_site(1).alt_m == pytest.approx(234)
+    assert observer_site(2).lat_deg == 46
+    assert observer_site(2).alt_m == 456
+
+
+def test_managed_manual_jog_checks_travel_at_night(scopes, monkeypatch):
+    dev = _device()
+    dev._motion.require_monitor = True
+    monkeypatch.setattr(ss, "compute_sun_altaz", lambda **kw: (100, -20))
+    sent = []
+
+    def send(payload):
+        if payload["method"] == "scope_get_horiz_coord":
+            return {"result": [84, 0]}
+        sent.append(payload)
+        return {"result": 0}
+
+    dev.send_message_param_sync = send
+    assert not dev.move_scope(90, 600, 3)
+    assert not sent
+    assert dev.move_scope(270, 600, 3)
+
+
+def test_manual_jog_checks_actual_encoder_azimuth_after_homing(scopes, monkeypatch):
+    dev = _device()
+    dev._motion.require_monitor = True
+    monkeypatch.setattr(
+        live_tracker,
+        "load_session_mount_frame",
+        lambda *args, **kwargs: MountFrame.from_identity_enu(),
+    )
+    tracker = CumulativeAzTracker()
+    tracker.reset(cum_az_deg=80, wrapped_az_deg=0)
+    monkeypatch.setattr(CumulativeAzTracker, "for_telescope", lambda *a, **k: tracker)
+    dev.send_message_param_sync = (
+        lambda msg: {"result": [30, 0]}
+        if msg["method"] == "scope_get_horiz_coord"
+        else {"result": 0}
+    )
+    assert not dev.move_scope(0, 100, 1)

@@ -27,6 +27,7 @@ callers see byte-for-byte the same dict shapes on either transport. See
 from __future__ import annotations
 
 from typing import Any
+from contextlib import contextmanager
 
 from device.alpaca_client import AlpacaClient
 
@@ -66,6 +67,7 @@ class InProcessMount:
 
     def __init__(self, seestar: Any, telescope_id: int) -> None:
         self._seestar = seestar
+        self._operation = None
         # Pin this session to its owner's generation. An operator stop or
         # emergency preemption invalidates future motion from the same loop,
         # even after the lockout clears. Ordinary zero-speed ticks and final
@@ -100,6 +102,13 @@ class InProcessMount:
         if params is not None:
             payload["params"] = params
         try:
+            if self._operation is not None:
+                from device.motion_authority import motion_kind
+
+                with self._seestar._motion.operation(
+                    self._operation, stop=motion_kind(payload) == "stop"
+                ):
+                    return self._seestar.send_message_param_sync(payload)
             return self._send(payload)
         except Exception:
             # The Alpaca action handler swallows any send-side exception into
@@ -170,3 +179,41 @@ def get_mount_client(
             return InProcessMount(dev, int(telescope_id))
 
     return HttpMount(host, resolved_port, int(telescope_id))
+
+
+@contextmanager
+def motion_session(cli, *, enabled=True):
+    """Reserve the device before a worker does setup or any motor I/O.
+
+    Lightweight simulated clients have no competing real device. Require an
+    explicit claim on both real transports, including a loopback HTTP fallback.
+    """
+    if not enabled or not isinstance(cli, (InProcessMount, AlpacaClient)):
+        yield
+        return
+    if cli._operation is not None:
+        raise RuntimeError("Mount client already has a motion session")
+    local = isinstance(cli, InProcessMount)
+    try:
+        if local:
+            op = cli._seestar.begin_motion()
+        else:
+            op = cli.action("begin_motion", {}).get("Value")
+    except Exception as exc:
+        raise RuntimeError(f"Motion admission failed: {exc}") from exc
+    if not isinstance(op, str) or len(op) != 32:
+        raise RuntimeError("Mount refused motion admission")
+    cli._operation = op
+    try:
+        yield
+    finally:
+        cli._operation = None
+        if local:
+            cli._seestar._motion.release(op)
+        else:
+            try:
+                reply = cli.action("end_motion", {"motion_session": op})
+            except Exception as exc:
+                raise RuntimeError("Motion session release unconfirmed") from exc
+            if reply.get("Value") is not True:
+                raise RuntimeError("Motion session release unconfirmed")

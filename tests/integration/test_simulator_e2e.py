@@ -171,6 +171,10 @@ def _build_front_test_app():
         front_app.CalibrateNighttimeStartResource(),
     )
     app.add_route(
+        "/api/{telescope_id:int}/calibrate_nighttime/capture",
+        front_app.CalibrateNighttimeCaptureResource(),
+    )
+    app.add_route(
         "/api/{telescope_id:int}/calibrate_nighttime/auto/start",
         front_app.CalibrateNighttimeAutoStartResource(),
     )
@@ -2242,3 +2246,17 @@ def test_44_startup_schedule_connects_and_starts(tmp_path, monkeypatch):
             if listener.udp_socket:
                 listener.udp_socket.close()
             lst_thread.join(timeout=2)
+
+
+def test_live_calibration_refuses_capture_during_motion(front_sim_bridge, monkeypatch):
+    from types import SimpleNamespace
+
+    state = {"mount": {"move_type": "goto"}}
+    mount = SimpleNamespace(method_sync=lambda method: {"result": state})
+    monkeypatch.setattr("device.mount_client.get_mount_client", lambda tid: mount)
+    response = front_sim_bridge["client"].simulate_post(
+        "/api/1/calibrate_nighttime/capture",
+        json={"encoder_az_deg": 12, "encoder_el_deg": 51},
+    )
+    assert response.status_code == 409
+    assert "idle" in response.json["error"]

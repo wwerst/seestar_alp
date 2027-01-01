@@ -53,6 +53,7 @@ from pathlib import Path
 from astropy.coordinates import EarthLocation
 
 from device.alpaca_client import AlpacaClient
+from device.mount_client import motion_session
 from device.rotation_calibration import (
     KEEP_MAX_DISTANCE_M,
     PriorInfo,
@@ -62,6 +63,7 @@ from device.rotation_calibration import (
     _topo_to_mount_azel,
     inspect_prior,
     mount_frame_euler_deg,
+    move_calibration_target,
     parse_calibrated_at,  # re-exported for CLI callers / tests
     predict_mount_azel,
     solve_rotation,
@@ -72,7 +74,6 @@ from device.target_frame import MountFrame
 from device.velocity_controller import (
     ensure_scenery_mode,
     measure_altaz_timed,
-    move_to_ff,
     set_tracking,
 )
 from scripts.trajectory.faa_dof import (
@@ -335,14 +336,6 @@ def _nudge_loop(
     Each nudge target is sun-checked (rotated to the sky through
     ``mount_frame``) before the mount moves; an unsafe nudge is refused
     and the target left unchanged."""
-    loc = EarthLocation.from_geodetic(0, 0, 0)
-    cur_el, cur_az = target_el_deg, target_az_deg
-    if not no_move and not dry_run:
-        try:
-            cur_el, cur_az = _read_encoder(cli)
-        except Exception as exc:
-            _print(f"  [warn] couldn't read encoder: {exc}")
-
     while True:
         try:
             raw = input("cmd> ").strip()
@@ -351,7 +344,7 @@ def _nudge_loop(
         if not raw:
             continue
         if raw in ("ok", "y", "accept"):
-            if no_move or dry_run:
+            if dry_run:
                 _print(
                     f"  [recorded synthetic encoder={target_az_deg:+.3f}, "
                     f"{target_el_deg:+.3f}]"
@@ -365,7 +358,7 @@ def _nudge_loop(
         if raw in ("quit", "q", "abort"):
             raise SystemExit("aborted by user")
         if raw == "show":
-            if no_move or dry_run:
+            if dry_run:
                 _print(
                     f"  synthetic target = az {target_az_deg:+.3f}° "
                     f"el {target_el_deg:+.3f}°"
@@ -394,25 +387,22 @@ def _nudge_loop(
             if not safe:
                 _print(f"  [refused] {reason}; target unchanged")
                 continue
-        target_az_deg, target_el_deg = new_az, new_el
-        _print(f"  target az={target_az_deg:+.3f}° el={target_el_deg:+.3f}°")
         if no_move or dry_run:
+            target_az_deg, target_el_deg = new_az, new_el
+            _print(f"  target az={target_az_deg:+.3f}° el={target_el_deg:+.3f}°")
             continue
-        try:
-            enc_el, enc_az, _stats = move_to_ff(
-                cli,
-                target_az_deg=target_az_deg,
-                target_el_deg=target_el_deg,
-                cur_az_deg=cur_az,
-                cur_el_deg=cur_el,
-                loc=loc,
-                tag="[calibrate]",
-                arrive_tolerance_deg=0.1,
-            )
-            cur_el, cur_az = enc_el, enc_az
-            _print(f"  arrived: az={enc_az:+.3f}° el={enc_el:+.3f}°")
-        except Exception as exc:
-            _print(f"  [warn] move_to_ff failed: {exc}")
+        # Read the actual pose for every nudge. An unconfirmed move ends
+        # this survey rather than becoming the origin for another command.
+        enc_el, enc_az = move_calibration_target(
+            cli,
+            cli.device,
+            mount_frame or MountFrame.from_identity_enu(site),
+            new_az,
+            new_el,
+            tolerance_deg=0.1,
+        )
+        target_az_deg, target_el_deg = new_az, new_el
+        _print(f"  arrived: az={enc_az:+.3f}° el={enc_el:+.3f}°")
 
 
 def _initial_slew(
@@ -429,7 +419,12 @@ def _initial_slew(
     we used."""
     if prior_frame is None:
         prior_frame = MountFrame.from_identity_enu(site)
-    pred_az, pred_el, _ = prior_frame.ecef_to_mount_azel(landmark.ecef())
+    az, el, slant = MountFrame.from_identity_enu(site).ecef_to_mount_azel(
+        landmark.ecef()
+    )
+    pred_az, pred_el = _topo_to_mount_azel(
+        az, el + terrestrial_refraction_deg(slant), prior_frame.topo_to_mount
+    )
     # Wrap az to [-180, 180) — encoder convention matches measure_altaz_timed.
     pred_az_wrapped = _wrap_pm180(pred_az)
     if no_move or dry_run:
@@ -438,24 +433,13 @@ def _initial_slew(
             f"el={pred_el:+.2f}°"
         )
         return pred_az_wrapped, pred_el
-    try:
-        cur_el, cur_az = _read_encoder(cli)
-    except Exception:
-        cur_el, cur_az = pred_el, pred_az_wrapped
-    _print(
-        f"  slewing to encoder az={pred_az_wrapped:+.2f}° el={pred_el:+.2f}° "
-        f"from az={cur_az:+.2f}° el={cur_el:+.2f}°"
-    )
-    loc = EarthLocation.from_geodetic(0, 0, 0)
-    new_el, new_az, _ = move_to_ff(
+    new_el, new_az = move_calibration_target(
         cli,
-        target_az_deg=pred_az_wrapped,
-        target_el_deg=pred_el,
-        cur_az_deg=cur_az,
-        cur_el_deg=cur_el,
-        loc=loc,
-        tag="[calibrate_rotation]",
-        arrive_tolerance_deg=0.3,
+        cli.device,
+        prior_frame,
+        pred_az_wrapped,
+        pred_el,
+        tolerance_deg=0.3,
     )
     _print(f"  arrived: az={new_az:+.3f}° el={new_el:+.3f}°")
     return new_az, new_el
@@ -467,7 +451,8 @@ def _initial_slew(
 def _sightings_to_json(sightings: list[Sighting]) -> str:
     out = []
     for s in sightings:
-        d = asdict(s)
+        # Sighting is slotted. Keep the standalone landmark file format.
+        d = {name: getattr(s, name) for name in s.__slots__ if name != "target"}
         d["landmark"] = asdict(s.landmark)
         out.append(d)
     return json.dumps(out, indent=2)
@@ -505,8 +490,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--out",
         type=Path,
-        default=_CAL_PATH,
-        help="calibration output path (default device/mount_calibration.json)",
+        default=None,
+        help="calibration output path (defaults to the selected mount’s file)",
     )
     parser.add_argument(
         "--altitude-m",
@@ -570,9 +555,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.yes_clear and args.keep_prior:
         parser.error("--yes-clear and --keep-prior are mutually exclusive")
-    if args.sightings is not None:
-        return _main_replay(args)
-    return _main_live(args)
+    if args.out is None:
+        from device.scope_state import scope_path
+
+        args.out = scope_path(_CAL_PATH, args.device)
+    try:
+        if args.sightings is not None:
+            return _main_replay(args)
+        return _main_live(args)
+    except (ValueError, RuntimeError, OSError) as exc:
+        _print(f"[calibrate] aborted: {exc}")
+        return 1
 
 
 # ---------- prior-calibration inspection -----------------------------
@@ -630,6 +623,9 @@ def _handle_clear_or_keep(
     if decision_keep:
         _print("[calibrate] keeping prior calibration for seeding.")
         return True
+    if getattr(args, "dry_run", False):
+        _print("[calibrate] dry run, ignoring prior without clearing it.")
+        return False
     # Back up + remove so downstream seeding treats the scope as uncalibrated.
     bak = prior.path.with_suffix(prior.path.suffix + ".bak")
     try:
@@ -825,14 +821,16 @@ def _main_live(args: argparse.Namespace) -> int:
         f"lon={site.lon_deg:+.6f}° alt={site.alt_m:.1f} m"
     )
 
-    if not args.dry_run and not args.no_move:
-        try:
+    chosen = _choose_targets(site)
+    active = not (args.dry_run or args.no_move)
+    with motion_session(cli, enabled=active):
+        if active:
             ensure_scenery_mode(cli)
             set_tracking(cli, False)
-        except Exception as exc:
-            _print(f"  [warn] scenery/tracking setup failed: {exc}")
+        return _survey(args, cli, site, chosen, prior_kept)
 
-    chosen = _choose_targets(site)
+
+def _survey(args, cli, site, chosen, prior_kept) -> int:
     prior_frame = _load_prior_frame(args.out, site) if prior_kept else None
     if prior_frame is not None:
         _print(f"[calibrate] seeding from existing calibration at {args.out}")
@@ -840,7 +838,7 @@ def _main_live(args: argparse.Namespace) -> int:
     # Working rotation used to predict the *next* landmark's encoder
     # pose. Starts from any prior calibration on disk; refined after
     # every successful sighting (yaw-only after #1, full 3-DOF once we
-    # have ≥2). Drives `_initial_slew` so landmark #2 lands close to
+    # have ≥3). Drives `_initial_slew` so landmark #2 lands close to
     # the correct encoder position even if the prior was identity.
     working_frame = prior_frame
     # Seed every fit from the kept prior so the yaw-only fits (< 3
@@ -899,14 +897,14 @@ def _main_live(args: argparse.Namespace) -> int:
             )
         )
 
-        # Progressive fit: yaw-only after the first sighting, full
-        # 3-DOF once we have ≥2. Print residuals so the user can judge
+        # Progressive fit: yaw-only for the first two sightings, full
+        # 3-DOF once we have ≥3. Print residuals so the user can judge
         # whether the sighting landed on the beacon or on a nearby
         # bright object (outliers show up as >1° el residual).
         interim = solve_rotation(sightings, site, **seed_kwargs)
         _print(
             f"  [progressive fit n={len(sightings)}, "
-            f"dof={'yaw' if len(sightings) == 1 else '3'}] "
+            f"dof={'yaw' if len(sightings) < 3 else '3'}] "
             f"yaw={interim.yaw_deg:+.3f}° "
             f"pitch={interim.pitch_deg:+.3f}° "
             f"roll={interim.roll_deg:+.3f}°  "
@@ -918,6 +916,13 @@ def _main_live(args: argparse.Namespace) -> int:
                 f"d_az={lm_rec['residual_az_deg']:+.3f}° "
                 f"d_el={lm_rec['residual_el_deg']:+.3f}°"
             )
+        # Never seed the next slew with an inconsistent partial solution.
+        if len(sightings) >= 2:
+            try:
+                interim.validate_for_commit()
+            except ValueError as exc:
+                _print(f"  [warn] keeping earlier frame: {exc}")
+                continue
         # Refresh the frame used for the next landmark's predictive slew.
         working_frame = MountFrame.from_euler_deg(
             yaw_deg=interim.yaw_deg,
@@ -962,9 +967,7 @@ def _main_replay(args: argparse.Namespace) -> int:
     # Replay has no clear-or-keep prompt; seed from the prior on disk only
     # when --keep-prior asks for it.
     seed_kwargs = (
-        _prior_seed_kwargs(_load_prior_frame(args.out, site))
-        if args.keep_prior
-        else {}
+        _prior_seed_kwargs(_load_prior_frame(args.out, site)) if args.keep_prior else {}
     )
     sol = solve_rotation(sightings, site, **seed_kwargs)
     _report_and_write(sol, site, args)
@@ -976,7 +979,7 @@ def _report_and_write(
     site: ObserverSite,
     args: argparse.Namespace,
 ) -> None:
-    _print("\n[calibrate] 3-DOF rotation fit:")
+    _print("\n[calibrate] rotation fit:")
     _print(f"  yaw   = {sol.yaw_deg:+8.3f}°")
     _print(f"  pitch = {sol.pitch_deg:+8.3f}°")
     _print(f"  roll  = {sol.roll_deg:+8.3f}°")
@@ -995,6 +998,7 @@ def _report_and_write(
     if args.dry_run:
         _print("\n[calibrate] --dry-run: skipping JSON write.")
         return
+    sol.validate_for_commit()
     write_calibration(args.out, sol, site, sol.per_landmark)
     _print(f"\n[calibrate] wrote {args.out}")
 

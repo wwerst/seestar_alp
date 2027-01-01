@@ -281,9 +281,9 @@ class _Config:
         self.steps_per_sec: int = self.get_toml("device", "steps_per_sec", 6)
         self.verify_injection: bool = self.get_toml("device", "verify_injection", True)
         if "seestars" in self._dict:
-            self.seestars = self._dict["seestars"]
+            configured = self._dict["seestars"]
         else:
-            self.seestars = [
+            configured = [
                 {
                     "name": "Seestar Alpha",
                     "ip_address": "seestar.local",
@@ -295,12 +295,16 @@ class _Config:
         # device_num is higher than the number of devices, we rewrite the device_num
         # sequentially.
 
-        for seestar in self.seestars:
-            if int(seestar["device_num"]) > len(self.seestars):
+        for seestar in configured:
+            if int(seestar["device_num"]) > len(configured):
                 counter = 1
-                for ss in self.seestars:
+                for ss in configured:
                     ss["device_num"] = counter
                     counter += 1
+
+        # Publish a complete list only. A reload never renumbers live sockets.
+        self.seestars = getattr(self, "_registered_devices", configured)
+        self.restart_required = self.seestars != configured
 
         # ---------------
         # Logging Section
@@ -393,10 +397,15 @@ class _Config:
         # Keep optional per-mount identity and site when the form renumbers
         # devices. A replacement host must not inherit the previous datum.
         by_host = {
-            dev["ip_address"]: dev for dev in self.seestars if "ip_address" in dev
+            dev["ip_address"]: dev
+            for dev in (
+                self._dict.get("seestars", self.seestars)
+                if getattr(self, "restart_required", False)
+                else self.seestars
+            )
+            if "ip_address" in dev
         }
         # Reset arrays
-        self.seestars = []
         self._dict["seestars"] = tomlkit.aot()
 
         # Check if 'ss_name' is a list
@@ -426,13 +435,23 @@ class _Config:
                 "device_num": new_device_num,
             }
             prior = by_host.get(ss_ip, {})
-            for key in ("state_id", "init_lat", "init_long"):
+            for key in (
+                "state_id",
+                "init_lat",
+                "init_long",
+                "init_alt",
+                "use_shared_limits",
+                "simulator",
+                "is_emulator",
+            ):
                 if key in prior:
                     device[key] = prior[key]
-            self.seestars.append(device)
             self._dict["seestars"].append(device.copy())
 
             new_device_num += 1
+
+        if not hasattr(self, "_registered_devices"):
+            self.seestars = list(self._dict["seestars"])
 
         # network
         self.set_toml("network", "ip_address", req.media["ip_address"])
@@ -593,6 +612,27 @@ class _Config:
             return current
         return margin
 
+    def pin_registered_devices(self):
+        """Keep the live device-number mapping stable until a process restart."""
+        identities = set()
+        numbers = set()
+        for entry in self.seestars:
+            identity = str(entry.get("state_id") or entry["ip_address"]).strip().lower()
+            number = int(entry["device_num"])
+            if (
+                not identity
+                or identity in identities
+                or number < 1
+                or number in numbers
+            ):
+                raise ValueError(
+                    "Each mount needs a unique device number and state identity"
+                )
+            identities.add(identity)
+            numbers.add(number)
+        self._registered_devices = [dict(dev) for dev in self.seestars]
+        self.seestars = self._registered_devices
+
     def load_toml(self, load_name=None):
         """
         Load a specific path to a toml file into this Config object
@@ -737,7 +777,7 @@ class _Config:
         Render list of seestars
         """
         ssHTML = ""
-        for seestar in self.seestars:
+        for seestar in self._dict.get("seestars", self.seestars):
             ssHTML += f"""<div id="device_div_{seestar["device_num"]}">
                                 <div class="col-sm-4 text-end">
                                     <label class="form-label">

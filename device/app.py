@@ -251,6 +251,7 @@ class DeviceMain:
         discovery.logger = logger
         set_shr_logger(logger)
 
+        Config.pin_registered_devices()
         logger.info(Config.seestars)
         telescope.start_seestar_federation(logger)
 

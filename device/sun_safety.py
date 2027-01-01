@@ -133,6 +133,21 @@ def monitor_options(telescope_id):
     return sun_options(monitor._site_reader())
 
 
+def command_sun_options(telescope_id, frame, loc=None):
+    """Use the session observer, falling back to the managed monitor/site."""
+    options = monitor_options(telescope_id)
+    site = getattr(frame, "site", None)
+    if site is not None:
+        scoped = sun_options(site)
+        for key in ("lat_deg", "lon_deg"):
+            if key in options and not abs(scoped[key] - options[key]) <= 1e-5:
+                raise ValueError("observer differs from solar monitor site")
+        return scoped | options
+    if not options and loc is not None and hasattr(loc, "lat"):
+        options = sun_options(scope_site(telescope_id, loc))
+    return options
+
+
 def rotate_pointing(frame, az_deg, el_deg, *, to_mount=False):
     """Rotate ENU unit vectors. A proper rotation preserves angular distance."""
     import numpy as np
@@ -400,6 +415,115 @@ def jog_path_points(
     if travel < 0.0:
         points += sample_azel_segment(az_deg, el_deg, -d_az, -d_el, step_deg=step_deg)
     return points
+
+
+def check_command_path(
+    az,
+    el,
+    angle,
+    speed,
+    duration,
+    *,
+    frame=None,
+    options=None,
+    limits=None,
+    el_min_deg=None,
+    el_max_deg=None,
+    age_s=0.0,
+    previous_rate=0.0,
+    sun_checker=None,
+    encoder_az=None,
+    unstowing=False,
+    homing=False,
+):
+    """Check a quantized velocity through expiry, including intervening points.
+
+    Use cumulative azimuth with limits. Supply encoder_az separately if
+    the cable datum was set by homing or a saved offset. Solar settings are
+    separate so a site with protection off still enforces joint travel.
+    Return (failure code or None, operator message). A stop never needs
+    authorization from this guard.
+    """
+    if not all(
+        math.isfinite(x) for x in (az, el, angle, speed, duration, age_s, previous_rate)
+    ) or not (0 <= age_s <= 2 and 0 <= speed and 0 < duration <= 10):
+        return "mount_error", "stale encoder or invalid speed command"
+
+    # Estimate coasting from the fitted warm-motor time constant. The
+    # previous velocity can point in a different direction, so allow its
+    # displacement during measurement and braking in *any* direction.
+    # Include 1% speed scale uncertainty on the new command.
+    brake_s = 0.35
+    margin = abs(previous_rate) * (age_s + brake_s)
+    travel = speed / _SPEED_PER_DEG_PER_SEC * (duration + brake_s) * 1.01
+    rad = math.radians(angle)
+    da, de = travel * round(math.cos(rad), 14), travel * round(math.sin(rad), 14)
+    low = -90.0 if el_min_deg is None else el_min_deg
+    high = 90.0 if el_max_deg is None else el_max_deg
+    if limits is not None:
+        az_lo = limits.usable_ccw_cum_deg
+        az_hi = limits.usable_cw_cum_deg
+        # A verified origin search starts on a hard stop. While returning
+        # inward, only the opposite bound can be approached.
+        leaving_low = homing and da > 0 and az >= limits.ccw_hard_stop_cum_deg
+        leaving_high = homing and da < 0 and az <= limits.cw_hard_stop_cum_deg
+        if not (
+            (leaving_low or az_lo <= min(az, az + da) - margin)
+            and (leaving_high or max(az, az + da) + margin <= az_hi)
+        ):
+            return (
+                "cable_wrap",
+                f"command from {az:+.3f}° to {az + da:+.3f}° exceeds cable travel",
+            )
+        low = max(low, limits.el_usable_down_deg)
+        high = min(high, limits.el_usable_up_deg)
+    if not (
+        # The stow position can be below the ordinary elevation band.
+        # Only an explicitly upward vertical escape may leave it.
+        (
+            (unstowing and da == 0 and de > 0 and el >= -90)
+            or -90 <= low <= min(el, el + de) - margin
+        )
+        and max(el, el + de) + margin <= high <= 90
+    ):
+        return (
+            "elevation_limit",
+            f"elevation {el:+.3f}° to {el + de:+.3f}° outside usable range",
+        )
+    if options is None:
+        return None, ""
+
+    try:
+        if frame is not None:
+            from device.target_frame import MountFrame
+
+            if isinstance(frame, MountFrame):
+                frame.check_current()
+        points = sample_azel_segment(
+            az if encoder_az is None else encoder_az, el, da, de, step_deg=0.5
+        )
+        # Sky distance along this curve cannot exceed encoder-plane distance.
+        # Inflate the cone by half a step to cover even a grazing crossing,
+        # plus the Sun's motion (~15°/hour) during command execution.
+        half_step = travel / (2 * (len(points) - 1))
+        solar_motion = 0.005 * (duration + age_s + brake_s)
+        opts = dict(options)
+        cone = opts.get("min_separation_deg", DEFAULT_MIN_SEPARATION_DEG)
+        threshold = opts.get("alt_threshold_deg", DEFAULT_ALT_THRESHOLD_DEG)
+        if not 0 < cone <= 180 or not -90 <= threshold <= 90:
+            return "sun_avoidance", "invalid solar protection settings"
+        opts["min_separation_deg"] = cone + margin + half_step + solar_motion
+        opts["alt_threshold_deg"] = max(-90.0, threshold - solar_motion)
+        check = sun_checker or is_sun_safe
+        for a, h in points:
+            if frame is not None:
+                a, h = rotate_pointing(frame, a, h)
+            safe, reason = check(a, h, **opts)
+            if not safe:
+                return "sun_avoidance", f"{reason} (command path)"
+    except Exception as exc:
+        return "sun_avoidance", f"sun_avoidance: command path check failed: {exc}"
+    return None, ""
 
 
 def compute_jog_angle(
@@ -871,35 +995,93 @@ class SunSafetyMonitor:
             )
 
 
+class EncoderClock:
+    """Check one continuous encoder stream against host monotonic time.
+
+    Firmware without a Timestamp field remains supported. Once observed,
+    the timestamp must stay present and advance, allowing short duplicate
+    intervals on mounts reporting whole seconds.
+    """
+
+    MAX_SKEW_S = 2.0
+
+    def __init__(self):
+        self.last_fw = None
+        self.first_fw = None
+        self.start = self.last_progress = 0.0
+
+    @staticmethod
+    def parse(raw) -> float | None:
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("invalid firmware timestamp") from exc
+        if isinstance(raw, bool) or not math.isfinite(value):
+            raise ValueError("invalid firmware timestamp")
+        return value
+
+    def observe(self, fw_t, now: float) -> None:
+        fw = self.parse(fw_t)
+        if fw is None:
+            if self.last_fw is not None:
+                raise ValueError("firmware timestamp disappeared")
+            return
+        if self.last_fw is None:
+            self.first_fw = self.last_fw = fw
+            self.start = self.last_progress = now
+            return
+        if fw < self.last_fw:
+            raise ValueError("firmware timestamp went backwards")
+        if fw == self.last_fw and now - self.last_progress >= self.MAX_SKEW_S:
+            raise ValueError("firmware timestamp stalled")
+        if abs((fw - self.first_fw) - (now - self.start)) > self.MAX_SKEW_S:
+            raise ValueError("firmware timestamp out of sync with host")
+        if fw > self.last_fw:
+            self.last_progress, self.last_fw = now, fw
+
+
+def encoder_angles(reply) -> tuple[float, float] | None:
+    """Validate a raw horizontal reply, returning encoder (alt, az)."""
+    if (
+        not isinstance(reply, dict)
+        or reply.get("error") is not None
+        or reply.get("code", 0) != 0
+        or not isinstance(reply.get("result"), (list, tuple))
+    ):
+        return None
+    result = reply["result"]
+    try:
+        if isinstance(result[0], bool) or isinstance(result[1], bool):
+            return None
+        alt, az = float(result[0]), float(result[1])
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if not (-90 <= alt <= 90 and math.isfinite(az)):
+        return None
+    return alt, az
+
+
 def make_scope_altaz_reader(method_sync: Callable[..., object]) -> AltazReader:
     """Return fresh (az, el) in encoder coordinates, never sky coordinates."""
+
+    clock = EncoderClock()
 
     def _read() -> Optional[tuple[float, float]]:
         try:
             start = time.monotonic()
             resp = method_sync("scope_get_horiz_coord")
+            now = time.monotonic()
+            angles = encoder_angles(resp)
+            if now - start > 2.0 or angles is None:
+                return None
+            clock.observe(resp.get("Timestamp"), now)
         except Exception:
             logger.debug("scope_get_horiz_coord failed", exc_info=True)
             return None
-        if (
-            time.monotonic() - start > 2.0
-            or not isinstance(resp, dict)
-            or resp.get("error") is not None
-            or resp.get("code", 0) != 0
-            or not isinstance(resp.get("result"), (list, tuple))
-        ):
-            return None
-        result = resp["result"]
-        try:
-            if isinstance(result[0], bool) or isinstance(result[1], bool):
-                return None
-            enc_alt = float(result[0])
-            enc_az = float(result[1])
-        except (TypeError, ValueError, IndexError, KeyError):
-            return None
-        if not (-90 <= enc_alt <= 90 and math.isfinite(enc_az)):
-            return None
-        return enc_az % 360.0, enc_alt
+        alt, az = angles
+        return az % 360.0, alt
 
     return _read
 
@@ -950,6 +1132,10 @@ __all__ = [
     "DEFAULT_ALT_THRESHOLD_DEG",
     "DEFAULT_MIN_SEPARATION_DEG",
     "AltazReader",
+    "EncoderClock",
+    "check_command_path",
+    "command_sun_options",
+    "encoder_angles",
     "RawJogCommand",
     "SafetyTrip",
     "SunSafetyLocked",

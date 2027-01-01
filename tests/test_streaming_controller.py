@@ -222,7 +222,7 @@ def test_track_exits_when_per_tick_sun_guard_trips(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sc,
         "_is_sun_safe",
-        lambda az, el: (False, "sun_avoidance: forced by test"),
+        lambda az, el, **kw: (False, "sun_avoidance: forced by test"),
     )
 
     result = track(cli, provider, max_duration_s=10.0)
@@ -465,7 +465,7 @@ def test_track_growing_live_provider_does_not_end_early(monkeypatch):
     import device.streaming_controller as sc
 
     # Deterministic regardless of time of day / sun position.
-    monkeypatch.setattr(sc, "_is_sun_safe", lambda az, el: (True, ""))
+    monkeypatch.setattr(sc, "_is_sun_safe", lambda az, el, **kw: (True, ""))
 
     provider = _FakeReferenceProvider(
         t0=time.time() - 1.0,
@@ -489,7 +489,7 @@ def test_track_live_provider_stall_exits_stall(monkeypatch):
     exits 'stall', not a false 'end_of_track'."""
     import device.streaming_controller as sc
 
-    monkeypatch.setattr(sc, "_is_sun_safe", lambda az, el: (True, ""))
+    monkeypatch.setattr(sc, "_is_sun_safe", lambda az, el, **kw: (True, ""))
 
     t0 = time.time() - 0.1
     frozen_tail = t0 + 0.2
@@ -521,7 +521,7 @@ def test_track_static_provider_horizon_is_end_of_track(monkeypatch):
     exits cleanly as 'end_of_track' (not 'stall')."""
     import device.streaming_controller as sc
 
-    monkeypatch.setattr(sc, "_is_sun_safe", lambda az, el: (True, ""))
+    monkeypatch.setattr(sc, "_is_sun_safe", lambda az, el, **kw: (True, ""))
 
     t0 = time.time() - 0.1
     provider = _FakeReferenceProvider(
@@ -550,7 +550,7 @@ def test_per_tick_sun_check_uses_calibrated_sky_frame(monkeypatch):
 
     captured: list[tuple[float, float]] = []
 
-    def _capture(az, el):
+    def _capture(az, el, **kw):
         captured.append((az, el))
         return (True, "")
 
@@ -604,7 +604,7 @@ def test_per_tick_sun_check_covers_commanded_pointing(monkeypatch):
 
     calls: list[tuple[float, float]] = []
 
-    def _stub(az, el):
+    def _stub(az, el, **kw):
         calls.append((float(az), float(el)))
         d_az = ((float(az) - 120.0 + 180.0) % 360.0) - 180.0
         if abs(d_az) < 10.0:
@@ -634,7 +634,7 @@ def test_per_tick_sun_check_safe_commanded_pointing_does_not_trip(monkeypatch):
     az 0 (outside the stub cone) and the track is not aborted for sun."""
     import device.streaming_controller as sc
 
-    def _stub(az, el):
+    def _stub(az, el, **kw):
         d_az = ((float(az) - 120.0 + 180.0) % 360.0) - 180.0
         if abs(d_az) < 10.0:
             return (False, "sun_avoidance: stub cone at az 120")

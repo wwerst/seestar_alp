@@ -50,7 +50,7 @@ from uuid import uuid4
 from astropy.coordinates import EarthLocation
 
 from device.config import Config
-from device.mount_client import get_mount_client
+from device.mount_client import get_mount_client, motion_session
 from device.plant_limits import AzimuthLimits, CumulativeAzTracker
 from device.reference_provider import ReferenceSample
 from device.streaming_controller import (
@@ -58,7 +58,6 @@ from device.streaming_controller import (
     track,
 )
 from device.velocity_controller import PositionLogger, measure_altaz_timed
-from scripts.trajectory.observer import build_site
 
 
 logger = logging.getLogger(__name__)
@@ -300,6 +299,7 @@ class MotionStatus:
     anchor_el_deg: float | None = None
     jog_id: str = ""
     jog_seq: int = 0
+    encoder_az_deg: float | None = None
 
 
 # ---------- CalibrateMotionSession ------------------------------------
@@ -354,6 +354,7 @@ class CalibrateMotionSession:
         self._lock = threading.Lock()
         self._t_start = 0.0
         self._last_tick: TickInfo | None = None
+        self._last_tick_at = -float("inf")
         # Rolling window of |err| samples for is_settled. Length = settled_ticks.
         self._err_history: deque[tuple[float, float]] = deque(
             maxlen=self._settled_ticks
@@ -391,17 +392,25 @@ class CalibrateMotionSession:
 
     def set_target(self, az_deg: float, el_deg: float) -> None:
         self.provider.set_target(az_deg, el_deg)
+        with self._lock:
+            self._err_history.clear()
 
     def nudge_target(self, d_az_deg: float, d_el_deg: float) -> None:
         self.provider.nudge_target(d_az_deg, d_el_deg)
+        with self._lock:
+            self._err_history.clear()
 
     def set_jog(
         self, az_degs: float, el_degs: float, *, cursor: tuple[str, int] | None = None
     ) -> bool:
-        return self.provider.set_jog(az_degs, el_degs, cursor=cursor)
+        accepted = self.provider.set_jog(az_degs, el_degs, cursor=cursor)
+        if accepted:
+            with self._lock:
+                self._err_history.clear()
+        return accepted
 
     def freeze_jog(self, *, cursor: tuple[str, int] | None = None) -> bool:
-        return self.provider.freeze_jog(cursor=cursor)
+        return self.set_jog(0.0, 0.0, cursor=cursor)
 
     def get_target(self) -> tuple[float, float]:
         return self.provider.get_target()
@@ -422,13 +431,18 @@ class CalibrateMotionSession:
             else self._settled_threshold_deg
         )
         n = int(ticks) if ticks is not None else self._settled_ticks
+        if self._stop_evt.is_set() or any(self.provider.get_jog()):
+            return False
         with self._lock:
+            # A frozen worker's old zero errors cannot authorize a capture.
+            if time.monotonic() - self._last_tick_at > 2.0:
+                return False
             hist = list(self._err_history)
         if len(hist) < n:
             return False
         # Look at the trailing n entries.
         for eaz, eel in hist[-n:]:
-            if abs(eaz) >= thr or abs(eel) >= thr:
+            if not (abs(eaz) < thr and abs(eel) < thr):
                 return False
         return True
 
@@ -480,6 +494,7 @@ class CalibrateMotionSession:
             errors=errors,
             anchor_az_deg=tick.anchor_az_deg,
             anchor_el_deg=tick.anchor_el_deg,
+            encoder_az_deg=tick.encoder_az_deg,
             jog_id=jog_id,
             jog_seq=jog_seq,
         )
@@ -493,6 +508,7 @@ class CalibrateMotionSession:
     def _on_tick(self, info: TickInfo) -> None:
         with self._lock:
             self._last_tick = info
+            self._last_tick_at = time.monotonic()
             self._err_history.append((info.err_az_deg, info.err_el_deg))
             self._phase = "track"
 
@@ -508,19 +524,28 @@ class CalibrateMotionSession:
         )
 
     def _run(self) -> None:
-        cli = self._connect_mount()
         try:
-            site = build_site()
-            loc = EarthLocation.from_geodetic(
-                lon=site.lon_deg,
-                lat=site.lat_deg,
-                height=site.alt_m,
-            )
+            cli = self._connect_mount()
+            with motion_session(cli, enabled=not self.dry_run):
+                self._run_reserved(cli)
         except Exception as exc:
             with self._lock:
-                self._errors.append(f"site lookup failed: {exc}")
-            site = None
-            loc = EarthLocation.from_geodetic(0, 0, 0)
+                self._errors.append(f"calibration motion failed: {exc}")
+                self._phase = "error"
+                self._exit_reason = "session_error"
+
+    def _run_reserved(self, cli) -> None:
+        site = self.provider.mount_frame.site
+        loc = EarthLocation.from_geodetic(
+            lon=site.lon_deg,
+            lat=site.lat_deg,
+            height=site.alt_m,
+        )
+        _, wrapped, _ = measure_altaz_timed(cli, loc)
+        tracker = CumulativeAzTracker.for_telescope(
+            self.telescope_id, wrapped, limits=self._az_limits
+        )
+        limits = tracker.effective_limits(self._az_limits)
         self._log_dir.mkdir(parents=True, exist_ok=True)
         run_tag = time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime())
         self._log_path = self._log_dir / f"{run_tag}.calibrate_motion.jsonl"
@@ -540,25 +565,6 @@ class CalibrateMotionSession:
 
         # track() owns every motor write, including the checked final stop.
         try:
-            tracker: CumulativeAzTracker | None
-            # Restore the persisted cable-wrap (cumulative az) state; the
-            # loader needs the current wrapped encoder az to validate it.
-            # Keep the fresh-tracker fallback on failure, but log it:
-            # track() saves the fresh state over the file on exit.
-            try:
-                _el_now, az_now_wrapped, _ = measure_altaz_timed(cli, loc)
-                tracker = CumulativeAzTracker.for_telescope(
-                    self.telescope_id, az_now_wrapped
-                )
-            except Exception as exc:
-                logger.warning(
-                    "could not load persisted cable-wrap state (%s); "
-                    "starting a fresh cumulative-az tracker, which will be "
-                    "saved over the state file when the session ends",
-                    exc,
-                )
-                tracker = CumulativeAzTracker.for_telescope(self.telescope_id)
-
             with self._lock:
                 self._phase = "track"
             try:
@@ -567,7 +573,7 @@ class CalibrateMotionSession:
                 result = track(
                     cli,
                     self.provider,
-                    az_limits=self._az_limits,
+                    az_limits=limits,
                     az_tracker=tracker,
                     position_logger=self._position_logger,
                     stop_signal=self._stop_evt,
