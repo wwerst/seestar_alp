@@ -223,7 +223,7 @@ class MountFrame:
 
         - `az_cum` is unwrapped (monotonic through ±180° crossings), in degrees.
         - `v_*` are °/s via central differences, smoothed by a 3-sample box
-          filter. Same convention replay.py already uses.
+          filter normalized to the samples available at both ends.
         - `a_*` are °/s² via central differences on the smoothed rates +
           the same 3-sample smoothing.
         - `slant` is in metres.
@@ -235,6 +235,8 @@ class MountFrame:
             raise ValueError(f"t_unix must be 1-D, got shape {t.shape}")
         if len(t) < 4:
             raise ValueError(f"need ≥4 samples for v/a derivation; got {len(t)}")
+        if not np.all(np.isfinite(t)) or not np.all(np.diff(t) > 0):
+            raise ValueError("trajectory times must be finite and strictly increasing")
         az_wrapped, el, slant = self.ecef_array_to_mount(ecef_xyz)
         # Guard at the ingestion boundary: the canonical device.geometry
         # unwrap_az_series raises ValueError on any non-finite az (produced
@@ -261,12 +263,14 @@ class MountFrame:
 def _smoothed_derivative(x: np.ndarray, t: np.ndarray) -> np.ndarray:
     """Central differences + 3-sample moving-average smoothing.
 
-    Matches the convention already in use by scripts/trajectory/replay.py so
-    the Phase 5 provider produces identical numbers on shared fixtures.
-    Non-uniform `t` is handled correctly by `np.gradient`.
+    Non-uniform `t` is handled by `np.gradient`. Divide the end windows
+    by two, not three. Zero padding underestimates the latest rate by a
+    third even in straight, constant-rate motion.
     """
     d = np.gradient(x, t)
     if d.size >= 3:
-        kernel = np.ones(3) / 3.0
-        d = np.convolve(d, kernel, mode="same")
+        filtered = np.convolve(d, np.ones(3) / 3.0, mode="same")
+        filtered[0] = (d[0] + d[1]) / 2
+        filtered[-1] = (d[-2] + d[-1]) / 2
+        return filtered
     return d

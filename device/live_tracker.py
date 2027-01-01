@@ -300,6 +300,8 @@ class _LiveBuffer:
             # timestamp — drop those. np.interp and the unwrap downstream
             # assume a sorted, non-duplicated time axis, so an equal/backdated
             # stamp must not be appended.
+            if not math.isfinite(t_unix) or not all(map(math.isfinite, ecef_xyz)):
+                return
             if self._samples and t_unix <= self._samples[-1].t_unix:
                 return
             self._samples.append(_LiveSample(t_unix=t_unix, ecef=ecef_xyz))
@@ -327,7 +329,7 @@ class LiveADSBProvider:
 
     Uses **linear interpolation** on mount-frame az/el between ADS-B
     samples (with 3-sample smoothing on velocity), and **constant-velocity
-    extrapolation** past the tail using the spline-derived velocity at the
+    extrapolation** past the tail using the smoothed velocity at the
     last sample. Rebuilds on a gated cadence as the buffer grows.
 
     Why not JsonlECEFProvider's cubic spline? Sparse live samples (~2–5 s
@@ -378,6 +380,18 @@ class LiveADSBProvider:
             return
         if len(t) < 2:
             return
+        # Align on an observation common to the old and new windows. A
+        # fresh unwrap starts at the wrapped bearing of the new head, which
+        # changes by a whole turn when a north crossing is evicted. Neither
+        # the physical mount nor the tracker's anchor changes at eviction.
+        prior_az = None
+        if self._t_arr.size:
+            idx = int(np.searchsorted(self._t_arr, t[0]))
+            if idx == len(self._t_arr) or self._t_arr[idx] != t[0]:
+                # The entire buffer rolled over without a shared observation.
+                # Inter-window travel is unknowable. Invalidate this session.
+                raise ValueError("lost continuous azimuth across live buffer gap")
+            prior_az = self._az_cum[idx]
         try:
             traj = (
                 self._mount_frame.ecef_traj_to_mount(
@@ -430,26 +444,34 @@ class LiveADSBProvider:
             self._v_el = v_el
             self._a_az = np.zeros(n)
             self._a_el = np.zeros(n)
+        if prior_az is not None:
+            self._az_cum += 360.0 * round((prior_az - self._az_cum[0]) / 360.0)
         self._gen = gen
-        self._last_build_t = time.time()
+        self._last_build_t = time.monotonic()
 
     def _ensure_inner(self) -> None:
-        with self._rebuild_lock:
-            if (
-                self._t_arr.size == 0
-                or (time.time() - self._last_build_t) >= self._rebuild_s
-            ):
-                self._rebuild()
+        if (
+            self._t_arr.size == 0
+            or (time.monotonic() - self._last_build_t) >= self._rebuild_s
+        ):
+            self._rebuild()
 
     def valid_range(self) -> tuple[float, float]:
-        self._ensure_inner()
-        if self._t_arr.size == 0:
-            now = time.time()
-            return (now, now)
-        return (float(self._t_arr[0]), float(self._t_arr[-1]))
+        with self._rebuild_lock:
+            self._ensure_inner()
+            if self._t_arr.size == 0:
+                now = time.time()
+                return (now, now)
+            return (float(self._t_arr[0]), float(self._t_arr[-1]))
 
     def sample(self, t_unix: float) -> ReferenceSample:
-        self._ensure_inner()
+        # A time-trim request can refresh the tables concurrently. Read the
+        # timestamp, positions and derivatives from the same generation.
+        with self._rebuild_lock:
+            self._ensure_inner()
+            return self._sample(t_unix)
+
+    def _sample(self, t_unix: float) -> ReferenceSample:
         if self._t_arr.size < 2:
             return ReferenceSample(
                 t_unix=float(t_unix),
@@ -476,8 +498,8 @@ class LiveADSBProvider:
                 el_deg=float(self._el[0] + self._v_el[0] * dt),
                 v_az_degs=float(self._v_az[0]),
                 v_el_degs=float(self._v_el[0]),
-                a_az_degs2=float(self._a_az[0]),
-                a_el_degs2=float(self._a_el[0]),
+                a_az_degs2=0.0,
+                a_el_degs2=0.0,
                 stale=(abs(dt) > self.extrapolation_s),
                 extrapolated=True,
             )
@@ -514,8 +536,8 @@ class LiveADSBProvider:
             el_deg=float(self._el[-1] + v_el_t * dt),
             v_az_degs=v_az_t,
             v_el_degs=v_el_t,
-            a_az_degs2=float(self._a_az[-1]),
-            a_el_degs2=float(self._a_el[-1]),
+            a_az_degs2=0.0,
+            a_el_degs2=0.0,
             stale=(dt > self.extrapolation_s),
             extrapolated=True,
         )
