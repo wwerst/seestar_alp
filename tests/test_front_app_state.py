@@ -1395,13 +1395,16 @@ class _StubMotion:
         self.target = (self.target[0] + daz, self.target[1] + del_)
         self.calls.append(("nudge_target", daz, del_))
 
-    def set_jog(self, az_degs, el_degs):
+    def set_jog(self, az_degs, el_degs, *, cursor):
+        assert cursor == ("session", 1)
         self.jog = (az_degs, el_degs)
         self.calls.append(("set_jog", az_degs, el_degs))
+        return True
 
     def freeze_jog(self):
         self.jog = (0.0, 0.0)
         self.calls.append(("freeze_jog",))
+        return True
 
     def status(self):
         from device.calibrate_motion import MotionStatus
@@ -1557,12 +1560,57 @@ def test_calibrate_motion_nudge_404_when_no_session(monkeypatch):
     assert "404" in str(resp.status)
 
 
+def test_calibrate_motion_jog_rejects_late_renewals(monkeypatch):
+    from device.calibrate_motion import CalibrateMotionSession
+
+    mgr = _patch_motion_manager(monkeypatch)
+    session = CalibrateMotionSession(16)
+    monkeypatch.setattr(session, "is_alive", lambda: True)
+    mgr.sessions[16] = session
+
+    def post(resource, body):
+        resp = _DummyJSONResp()
+        resource.on_post(_DummyJSONReq(body), resp, telescope_id=16)
+        return resp
+
+    jog = front_app.CalibrateMotionJogResource
+    freeze = front_app.CalibrateMotionFreezeResource
+    command = {"az_degs": 4.0}
+    assert post(jog, command).status == falcon.HTTP_400
+    command.update(jog_id=session.status().jog_id, jog_seq=1)
+    assert post(jog, command).status == falcon.HTTP_200
+    assert post(freeze, dict(command, jog_seq=3)).status == falcon.HTTP_200
+    assert post(jog, dict(command, jog_seq=2)).status == falcon.HTTP_409
+    assert session.status().jog_az_degs == 0
+    assert post(jog, dict(command, jog_seq=4)).status == falcon.HTTP_200
+    # Legacy stop invalidates even higher sequence numbers in flight.
+    assert post(freeze, {}).status == falcon.HTTP_200
+    assert post(jog, dict(command, jog_seq=5)).status == falcon.HTTP_409
+    assert session.status().jog_az_degs == 0
+
+
+def test_calibrate_page_renews_only_held_keys_and_revokes_on_blur():
+    html = front_app.fetch_template("calibrate_rotation.html").render(
+        telescope_id=1,
+        **_minimal_context("calibrate_rotation", online=True),
+    )
+    assert "const jog_seq = ++motionState.jog_seq" in html
+    assert (
+        "current() && heldKeys.size && motionState.active && !document.hidden" in html
+    )
+    assert "window.addEventListener('blur', freezeJogIfActive)" in html
+    assert "if (document.visibilityState !== 'visible') freezeJogIfActive()" in html
+    assert "motion_id: motionState.jog_id" in html
+
+
 def test_calibrate_motion_jog_clamps_rate(monkeypatch):
     mgr = _patch_motion_manager(monkeypatch)
     stub = _StubMotion()
     stub.telescope_id = 16
     mgr.sessions[16] = stub
-    req = _DummyJSONReq(body={"az_degs": 99.0, "el_degs": -99.0})
+    req = _DummyJSONReq(
+        body={"az_degs": 99.0, "el_degs": -99.0, "jog_id": "session", "jog_seq": 1}
+    )
     resp = _DummyJSONResp()
     front_app.CalibrateMotionJogResource.on_post(req, resp, telescope_id=16)
     assert "200" in str(resp.status)
@@ -2321,7 +2369,7 @@ def _patch_joystick(monkeypatch, dev, locked=False, jogging=False):
     monkeypatch.setattr(front_app, "do_action_device", fake_do_action_device)
     monkeypatch.setattr(front_app, "method_sync", lambda *a, **k: None)
     monkeypatch.setattr(front_app.telescope, "seestar_dev", {1: dev})
-    monkeypatch.setattr(ss, "sun_safety_is_locked_out", lambda: locked)
+    monkeypatch.setattr(ss, "sun_safety_is_locked_out", lambda tid: locked)
     monkeypatch.setattr(ss, "sun_safety_jog_in_progress", fake_jog)
     return calls, jog_queries
 
@@ -3041,7 +3089,7 @@ def _patch_live_tracker_manager(monkeypatch, start_impl):
             start_impl(session)
 
     monkeypatch.setattr(lt, "get_catalog", lambda: _Catalog())
-    monkeypatch.setattr(lt, "load_session_mount_frame", lambda: object())
+    monkeypatch.setattr(lt, "load_session_mount_frame", lambda tid: object())
     monkeypatch.setattr(lt, "get_manager", lambda: _Manager())
     monkeypatch.setattr(lt, "LiveTrackSession", lambda **kw: object())
     return lt
@@ -3471,7 +3519,7 @@ def test_stream_quality_post_applies_and_persists(monkeypatch):
     )
     persisted = {}
     monkeypatch.setattr(
-        front_app, "_persist_stream_quality", lambda vals: persisted.update(vals)
+        front_app, "_persist_stream_quality", lambda vals, tid: persisted.update(vals)
     )
 
     req = _DummyJSONReq(body={"max_stream_fps": 8, "jpeg_quality": 60})
@@ -3496,7 +3544,7 @@ def test_stream_quality_post_clamps_out_of_range(monkeypatch):
         front_app, "telescope", SimpleNamespace(get_seestar_imager=_boom_imager)
     )
     monkeypatch.setattr(Config, "get_toml", lambda s, i, d: d)
-    monkeypatch.setattr(front_app, "_persist_stream_quality", lambda vals: None)
+    monkeypatch.setattr(front_app, "_persist_stream_quality", lambda vals, tid: None)
 
     req = _DummyJSONReq(body={"max_stream_fps": 999, "jpeg_quality": 5000})
     resp = _DummyJSONResp()

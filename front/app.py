@@ -5528,11 +5528,14 @@ def _stream_quality_current(telescope_id):
             return dict(imager.stream_quality())
         except Exception:
             pass
-    return SeestarImaging.default_stream_quality()
+    return SeestarImaging.default_stream_quality(telescope_id)
 
 
-def _persist_stream_quality(vals):
-    """Persist the stream-quality knobs to config.toml under ``[stream_quality]``.
+_stream_quality_persist_lock = threading.Lock()
+
+
+def _persist_stream_quality(vals, telescope_id=None):
+    """Persist a per-mount override, preserving shared stream defaults.
 
     Uses the Config toml helpers (``set_toml`` + ``save_toml``). The section
     is created on first write since it isn't present in older config.toml
@@ -5541,12 +5544,19 @@ def _persist_stream_quality(vals):
     """
     import tomlkit
 
-    section = "stream_quality"
-    if section not in Config._dict:
-        Config._dict[section] = tomlkit.table()
-    Config.set_toml(section, "max_stream_fps", float(vals["max_stream_fps"]))
-    Config.set_toml(section, "jpeg_quality", int(vals["jpeg_quality"]))
-    Config.save_toml()
+    from device.scope_state import scope_key
+
+    section = (
+        "stream_quality"
+        if telescope_id is None
+        else "stream_quality_" + scope_key(telescope_id)
+    )
+    with _stream_quality_persist_lock:
+        if section not in Config._dict:
+            Config._dict[section] = tomlkit.table()
+        Config.set_toml(section, "max_stream_fps", float(vals["max_stream_fps"]))
+        Config.set_toml(section, "jpeg_quality", int(vals["jpeg_quality"]))
+        Config.save_toml()
 
 
 class LiveStreamQualityResource:
@@ -5626,7 +5636,7 @@ class LiveStreamQualityResource:
         # Persist so the setting survives a restart. A disk failure here must
         # not fail the request — the runtime change already took effect.
         try:
-            _persist_stream_quality(vals)
+            _persist_stream_quality(vals, telescope_id)
         except Exception as exc:
             logger.warning(
                 f"stream_quality: persist to config.toml failed for {telescope_id}: {exc}"
@@ -5686,10 +5696,10 @@ class LiveTrackerTrackResource:
             return
 
         catalog = get_catalog()
-        mount_frame = load_session_mount_frame()
         try:
+            mount_frame = load_session_mount_frame(telescope_id)
             provider = catalog.make_provider(kind, target_id, mount_frame)
-        except (KeyError, NotImplementedError, ValueError) as exc:
+        except (KeyError, NotImplementedError, TypeError, OSError, ValueError) as exc:
             resp.status = falcon.HTTP_400
             resp.content_type = "application/json"
             resp.text = json.dumps({"error": str(exc)})
@@ -5836,6 +5846,14 @@ def _sun_safety_payload():
         return {"tripped": False, "trip": None}
     trip = m.last_trip()
     if trip is None:
+        if m.fault:
+            return {
+                "tripped": True,
+                "trip": {
+                    "message": f"Telescope {m.telescope_id} locked out. {m.fault}",
+                    "telescope_id": m.telescope_id,
+                },
+            }
         return {"tripped": False, "trip": None}
     return {
         "tripped": True,
@@ -5851,6 +5869,7 @@ def _sun_safety_payload():
             "jog_speed": int(trip.jog_speed),
             "jog_duration_s": int(trip.jog_duration_s),
             "message": trip.message,
+            "telescope_id": m.telescope_id,
         },
     }
 
@@ -5889,6 +5908,12 @@ class SunSafetyDismissResource:
 _CALIBRATION_JSON_PATH = (
     Path(__file__).resolve().parents[1] / "device" / "mount_calibration.json"
 )
+
+
+def _calibration_path(telescope_id):
+    from device.scope_state import scope_path
+
+    return scope_path(_CALIBRATION_JSON_PATH, telescope_id)
 
 
 def _calibration_status_dict(status):
@@ -5982,7 +6007,7 @@ class CalibrationPriorResource:
             resp.content_type = "application/json"
             resp.text = json.dumps({"error": f"GPS unavailable: {exc}"})
             return
-        prior = inspect_prior(_CALIBRATION_JSON_PATH, lat, lon)
+        prior = inspect_prior(_calibration_path(telescope_id), lat, lon)
         payload = {
             "gps": {"lat_deg": lat, "lon_deg": lon},
             "prior_present": prior is not None,
@@ -6335,12 +6360,13 @@ class CalibrationStartResource:
         site = build_site(lat_deg=lat, lon_deg=lon, alt_m=alt_m)
 
         prior_frame = None
-        if clear_prior and _CALIBRATION_JSON_PATH.exists():
-            bak = _CALIBRATION_JSON_PATH.with_suffix(
-                _CALIBRATION_JSON_PATH.suffix + ".bak",
+        calibration_path = _calibration_path(telescope_id)
+        if clear_prior and calibration_path.exists():
+            bak = calibration_path.with_suffix(
+                calibration_path.suffix + ".bak",
             )
             try:
-                _CALIBRATION_JSON_PATH.replace(bak)
+                calibration_path.replace(bak)
             except OSError as exc:
                 resp.status = falcon.HTTP_500
                 resp.content_type = "application/json"
@@ -6349,10 +6375,10 @@ class CalibrationStartResource:
                 )
                 return
         else:
-            if _CALIBRATION_JSON_PATH.exists():
+            if calibration_path.exists():
                 try:
                     prior_frame = MountFrame.from_calibration_json(
-                        _CALIBRATION_JSON_PATH,
+                        calibration_path,
                         site=site,
                     )
                 except Exception:
@@ -6480,7 +6506,7 @@ class CalibrationStartResource:
             telescope_id=int(telescope_id),
             target_specs=target_specs,
             site=site,
-            out_path=_CALIBRATION_JSON_PATH,
+            out_path=_calibration_path(telescope_id),
             prior_frame=prior_frame,
             dry_run=dry_run,
             plate_solver=plate_solver,
@@ -6822,6 +6848,8 @@ def _motion_status_dict(status):
         "cur_el_deg": status.cur_el_deg,
         "err_az_deg": status.err_az_deg,
         "err_el_deg": status.err_el_deg,
+        "jog_id": status.jog_id,
+        "jog_seq": status.jog_seq,
         "jog_az_degs": status.jog_az_degs,
         "jog_el_degs": status.jog_el_degs,
         "is_settled": status.is_settled,
@@ -6898,15 +6926,15 @@ class CalibrateMotionStartResource:
             resp.content_type = "application/json"
             resp.text = json.dumps(_motion_status_dict(existing.status()))
             return
-        session = CalibrateMotionSession(
-            telescope_id=int(telescope_id),
-            initial_az_deg=initial_az_deg,
-            initial_el_deg=initial_el_deg,
-            dry_run=bool(body.get("dry_run", False)),
-        )
         try:
+            session = CalibrateMotionSession(
+                telescope_id=int(telescope_id),
+                initial_az_deg=initial_az_deg,
+                initial_el_deg=initial_el_deg,
+                dry_run=bool(body.get("dry_run", False)),
+            )
             get_calibrate_motion_manager().start(session)
-        except RuntimeError as exc:
+        except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
             resp.status = falcon.HTTP_409
             resp.content_type = "application/json"
             resp.text = json.dumps({"error": str(exc)})
@@ -7052,6 +7080,33 @@ class CalibrateMotionNudgeResource:
         )
 
 
+def _motion_jog_command(session, body, resp, rates=None):
+    """Sequence jog and freeze against the same session-local counter."""
+    resp.content_type = "application/json"
+    if rates is None and not body:
+        # An unconditional stop is still available to older clients. It
+        # rotates the session cursor to fence off any pending renewals.
+        accepted = session.freeze_jog()
+    else:
+        jog_id = body.get("jog_id") if isinstance(body, dict) else None
+        seq = body.get("jog_seq") if isinstance(body, dict) else None
+        if not isinstance(jog_id, str) or type(seq) is not int or seq <= 0:
+            resp.status = falcon.HTTP_400
+            resp.text = json.dumps({"error": "jog_id and positive jog_seq required"})
+            return
+        cursor = (jog_id, seq)
+        if rates is None:
+            accepted = session.freeze_jog(cursor=cursor)
+        else:
+            accepted = session.set_jog(*rates, cursor=cursor)
+    if not accepted:
+        resp.status = falcon.HTTP_409
+        resp.text = json.dumps({"error": "stale jog command or expired lease"})
+        return
+    resp.status = falcon.HTTP_200
+    resp.text = json.dumps(_motion_status_dict(session.status()))
+
+
 class CalibrateMotionJogResource:
     """Set a constant-velocity jog rate on the static target."""
 
@@ -7087,16 +7142,7 @@ class CalibrateMotionJogResource:
         session = _motion_session_or_404(req, resp, telescope_id)
         if session is None:
             return
-        session.set_jog(az_degs, el_degs)
-        from device.calibrate_motion import get_calibrate_motion_manager
-
-        resp.status = falcon.HTTP_200
-        resp.content_type = "application/json"
-        resp.text = json.dumps(
-            _motion_status_dict(
-                get_calibrate_motion_manager().status(int(telescope_id))
-            )
-        )
+        _motion_jog_command(session, body, resp, (az_degs, el_degs))
 
 
 class CalibrateMotionFreezeResource:
@@ -7107,16 +7153,11 @@ class CalibrateMotionFreezeResource:
         session = _motion_session_or_404(req, resp, telescope_id)
         if session is None:
             return
-        session.freeze_jog()
-        from device.calibrate_motion import get_calibrate_motion_manager
-
-        resp.status = falcon.HTTP_200
-        resp.content_type = "application/json"
-        resp.text = json.dumps(
-            _motion_status_dict(
-                get_calibrate_motion_manager().status(int(telescope_id))
-            )
-        )
+        try:
+            body = req.media or {}
+        except Exception:
+            body = {}
+        _motion_jog_command(session, body, resp)
 
 
 # ---- Nighttime calibration (plate-solve) -----------------------------
@@ -7261,7 +7302,7 @@ class CalibrateNighttimeStartResource:
         session = NighttimeCalibrationSession(
             telescope_id=int(telescope_id),
             site=site,
-            out_path=_CALIBRATION_JSON_PATH,
+            out_path=_calibration_path(telescope_id),
             plate_solver=plate_solver,
         )
         try:
@@ -7762,26 +7803,6 @@ class CalibrateNighttimeAutoStartResource:
             resp.content_type = "application/json"
             resp.text = json.dumps({"error": "exposure_ms must be int"})
             return
-        # Stop the calibrate-motion streaming controller (if running) —
-        # it issues continuous scope_speed_move commands at the page's
-        # tick rate and would race with scope_goto, causing every slew
-        # to come back as firmware error 203 "equipment is moving".
-        # The page can re-engage the motion session once auto-run ends
-        # by reloading or clicking back into manual nudge mode.
-        try:
-            from device.calibrate_motion import get_calibrate_motion_manager
-
-            mm = get_calibrate_motion_manager().get(int(telescope_id))
-            if mm is not None and mm.is_alive():
-                logger.info(
-                    "auto-calibrate: stopping calibrate-motion session for telescope %d",
-                    int(telescope_id),
-                )
-                mm.stop(timeout=5.0)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "auto-calibrate: failed to stop calibrate-motion session: %s", exc
-            )
         runner = NighttimeAutoRunner(
             session=session,
             candidates=candidates,
@@ -7793,7 +7814,9 @@ class CalibrateNighttimeAutoStartResource:
             n_success_target=max(1, n_target),
         )
         try:
-            get_nighttime_auto_manager().start(int(telescope_id), runner)
+            get_nighttime_auto_manager().start(
+                int(telescope_id), runner, motion_id=body.get("motion_id")
+            )
         except RuntimeError as exc:
             resp.status = falcon.HTTP_409
             resp.content_type = "application/json"
@@ -8722,7 +8745,7 @@ class StellariumResource:
 #         resp.text = ra_dec_j2000
 
 
-def _sun_safety_locked_out():
+def _sun_safety_locked_out(telescope_id):
     """True while the sun-safety emergency lockout is active. Never raises.
 
     ``sun_safety_is_locked_out`` is already non-raising and returns False
@@ -8733,7 +8756,7 @@ def _sun_safety_locked_out():
         from device.sun_safety import sun_safety_is_locked_out
     except ImportError:
         return False
-    return sun_safety_is_locked_out()
+    return sun_safety_is_locked_out(telescope_id)
 
 
 def _sun_safety_jog_in_progress_for(telescope_id):
@@ -8823,7 +8846,7 @@ class TelescopePositionResource(BaseResource):
                             "params": {"speed": 0, "angle": 0, "dur_sec": 3},
                         },
                     )
-            elif _sun_safety_locked_out():
+            elif _sun_safety_locked_out(telescope_id):
                 # Cheap in-process check, polled every 250 ms by the joystick:
                 # no device RPC while the emergency lockout holds the mount.
                 refused = "move refused: sun-safety emergency lockout active"

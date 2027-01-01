@@ -158,6 +158,26 @@ def _build_front_test_app():
         "/api/{telescope_id:int}/calibration/cancel",
         front_app.CalibrationCancelResource(),
     )
+    app.add_route(
+        "/api/{telescope_id:int}/calibrate_motion/start",
+        front_app.CalibrateMotionStartResource(),
+    )
+    app.add_route(
+        "/api/{telescope_id:int}/calibrate_motion/jog",
+        front_app.CalibrateMotionJogResource(),
+    )
+    app.add_route(
+        "/api/{telescope_id:int}/calibrate_nighttime/start",
+        front_app.CalibrateNighttimeStartResource(),
+    )
+    app.add_route(
+        "/api/{telescope_id:int}/calibrate_nighttime/auto/start",
+        front_app.CalibrateNighttimeAutoStartResource(),
+    )
+    app.add_route(
+        "/api/{telescope_id:int}/calibrate_nighttime/stop",
+        front_app.CalibrateNighttimeStopResource(),
+    )
     # ---- Sun safety ----
     app.add_route("/api/sun_safety/status", front_app.SunSafetyStatusResource())
     app.add_route("/api/sun_safety/dismiss", front_app.SunSafetyDismissResource())
@@ -753,6 +773,113 @@ def test_06e_live_tracker_adsbfi_poller_deferred_to_first_list_live():
             catalog._live_thread.join(timeout=2.0)
 
 
+def test_calibrate_jog_disconnect_stops_simulator(
+    front_sim_bridge, monkeypatch, tmp_path
+):
+    """Supplement the TCP simulator's missing horizontal encoder."""
+    import device.calibrate_motion as cm
+
+    client = front_sim_bridge["client"]
+    moves = []
+
+    class SimMount:
+        def method_sync(self, method, params=None):
+            if method == "scope_get_horiz_coord":
+                return {"result": [20, 10]}
+            reply = front_app.do_action_device(
+                "method_sync", 1, {"method": method, "params": params}
+            )["Value"]
+            if method == "scope_speed_move":
+                moves.append(params["speed"])
+            return reply
+
+    monkeypatch.setattr(cm, "_MANAGER", cm.CalibrateMotionManager())
+    monkeypatch.setattr(cm, "_LOG_DIR", tmp_path)
+    monkeypatch.setattr(cm, "get_mount_client", lambda *a, **kw: SimMount())
+    monkeypatch.setattr("device.plant_limits._STATE_JSON", tmp_path / "state.json")
+    monkeypatch.setattr(
+        "device.streaming_controller._is_sun_safe", lambda *a, **kw: (True, "")
+    )
+    root = "/api/1/calibrate_motion"
+    response = client.simulate_post(root + "/start", json={})
+    assert response.status_code == 200
+    session = cm.get_calibrate_motion_manager().get(1)
+    try:
+        response = client.simulate_post(
+            root + "/jog",
+            json={"az_degs": 4.0, "jog_id": response.json["jog_id"], "jog_seq": 1},
+        )
+        assert response.status_code == 200
+        # Simulate closing the tab without a freeze or a stop beacon.
+        session._thread.join(timeout=5)
+        assert not session.is_alive()
+        assert session.status().exit_reason == "jog_expired", session.status().errors
+        assert moves[0] > 0 and moves[-1] == 0
+    finally:
+        session.stop()
+
+
+def test_calibrate_auto_delegates_only_from_active_parent(
+    front_sim_bridge, monkeypatch
+):
+    """Exercise both HTTP routes and the actual per-telescope start lock."""
+    import device.live_tracker as lt
+    import device.nighttime_calibration as nc
+
+    monkeypatch.setattr(nc, "_MANAGER", nc.NighttimeCalibrationManager())
+    monkeypatch.setattr(nc, "_AUTO_MANAGER", nc.NighttimeAutoManager())
+    monkeypatch.setattr(lt, "_MANAGER", lt.LiveTrackManager())
+    monkeypatch.setattr(
+        "scripts.trajectory.observer.fetch_telescope_lonlat", lambda cli: (34, -118)
+    )
+    monkeypatch.setattr(
+        nc,
+        "pick_auto_calibration_targets",
+        lambda *a, **kw: [nc.AutoCandidate("Simulated", 10, 70)],
+    )
+    # No real plate-solver, star selection or telescope motion in this test.
+    monkeypatch.setattr(
+        front_app, "_make_nighttime_auto_prepare_func", lambda *a, **kw: None
+    )
+    entered, release = threading.Event(), threading.Event()
+
+    def fake_slew(az, el):
+        entered.set()
+        release.wait(5)
+        return False
+
+    monkeypatch.setattr(
+        front_app, "_make_nighttime_auto_slew_func", lambda tid: fake_slew
+    )
+    client = front_sim_bridge["client"]
+    root = "/api/1/calibrate_nighttime"
+    assert client.simulate_post(root + "/start", json={}).status_code == 200
+    parent = nc.get_nighttime_manager().get(1)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                lt.get_manager(), "get", lambda tid: threading.current_thread()
+            )
+            refused = client.simulate_post(root + "/auto/start", json={})
+            assert refused.status_code == 409
+            assert "live-tracking" in refused.json["error"]
+            assert not entered.is_set()
+
+        accepted = client.simulate_post(root + "/auto/start", json={})
+        assert accepted.status_code == 200, accepted.text
+        assert entered.wait(3)
+        runner = nc.get_nighttime_auto_manager().get(1)
+        assert runner.session is parent
+        assert client.simulate_post(root + "/stop", json={}).status_code == 200
+        assert not parent.is_active()
+        release.set()
+        runner._thread.join(3)
+        assert runner.status().phase == "cancelled"
+    finally:
+        release.set()
+        nc.get_nighttime_manager().stop(1)
+
+
 def test_06c_calibrate_rotation_smoke(front_sim_bridge):
     """Basic contract check for the calibrate-rotation page + API.
 
@@ -867,7 +994,7 @@ def test_06h_stream_quality_endpoint_roundtrip(front_sim_bridge, monkeypatch):
 
     persisted = {}
     monkeypatch.setattr(
-        front_app, "_persist_stream_quality", lambda vals: persisted.update(vals)
+        front_app, "_persist_stream_quality", lambda vals, tid: persisted.update(vals)
     )
 
     # GET -> sane defaults with both knobs present.
@@ -2099,6 +2226,9 @@ def test_44_startup_schedule_connects_and_starts(tmp_path, monkeypatch):
             run_startup_schedule(dev, str(sched), connect_timeout=10, poll_interval=0.1)
             is True
         )
+        deadline = time.monotonic() + 5
+        while dev.schedule["state"] == "starting" and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert dev.schedule["state"] == "working"
     finally:
         try:
