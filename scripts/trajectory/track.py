@@ -215,7 +215,8 @@ def _run_owned(args, cli, provider, loc, pass_name, stop_signal):
     cur_cum = tracker.update(az0_wrapped)
     az_limits = tracker.effective_limits(az_limits)
     start = starting_cumulative_azimuth(
-        provider, cur_cum, time.time() + args.latency_s, absolute_mode=args.absolute
+        provider, cur_cum, time.time() + args.latency_s,
+        absolute_mode=args.absolute, encoder_az=az0_wrapped,
     )
     pre = pre_check(
         provider, az_limits=az_limits, starting_cum_az_deg=start,

@@ -148,3 +148,41 @@ def test_trim_errors_distinct_from_stale_source(run, age, offset, reason):
     result = track(offset_provider=lambda: sc.OffsetSnapshot(time_offset_s=offset))
     assert result.exit_reason == reason
     assert mount.commands == [(0, 0, 1)]
+
+
+def test_absolute_track_respects_homed_encoder_datum(run, monkeypatch):
+    from device.reference_provider import starting_cumulative_azimuth
+
+    mount, provider, stop, track = run
+    mount.set_position(0.58, 46)
+    provider.ref = replace(provider.ref, az_cum_deg=0.58, v_el_degs=0)
+    tracker = CumulativeAzTracker()
+    tracker.reset(cum_az_deg=0, wrapped_az_deg=0.58)
+    monkeypatch.setattr(tracker, "save", lambda: None)
+    assert starting_cumulative_azimuth(
+        provider, 0, provider.start, absolute_mode=True, encoder_az=0.58
+    ) == pytest.approx(0)
+    rays = []
+
+    def observe(az, el, **kw):
+        rays.append(az)
+        return True, ""
+
+    monkeypatch.setattr(sc, "_is_sun_safe", observe)
+    result = track(
+        absolute_mode=True, az_tracker=tracker, tick_callback=lambda _: stop.set()
+    )
+    assert result.ok
+    assert result.az_err_rms == pytest.approx(0)
+    assert mount.commands == [(0, 0, 1)]
+    assert rays[:2] == pytest.approx([0.58, 0.58])
+
+
+def test_streaming_stops_on_frozen_encoder_timestamp(run, monkeypatch):
+    mount, _, _, track = run
+    monkeypatch.setattr(sc, "measure_altaz_timed", lambda *args: (46, 0, 32))
+    result = track()
+    assert result.exit_reason == "mount_error"
+    assert "timestamp" in result.errors[-1].lower()
+    assert mount.commands[0][0] > 0
+    assert mount.commands[-1] == (0, 0, 1)

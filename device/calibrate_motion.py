@@ -299,6 +299,7 @@ class MotionStatus:
     anchor_el_deg: float | None = None
     jog_id: str = ""
     jog_seq: int = 0
+    encoder_az_deg: float | None = None
 
 
 # ---------- CalibrateMotionSession ------------------------------------
@@ -493,6 +494,7 @@ class CalibrateMotionSession:
             errors=errors,
             anchor_az_deg=tick.anchor_az_deg,
             anchor_el_deg=tick.anchor_el_deg,
+            encoder_az_deg=tick.encoder_az_deg,
             jog_id=jog_id,
             jog_seq=jog_seq,
         )

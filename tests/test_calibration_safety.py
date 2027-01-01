@@ -106,7 +106,9 @@ def test_streaming_stop_rejection_is_an_error(streaming, monkeypatch):
     assert any("stop" in err and "203" in err for err in result.errors)
 
 
-def test_nudge_between_tick_and_delegation_preserves_anchor(streaming, tmp_path):
+@pytest.mark.parametrize("cum", [10, 369.42])
+def test_nudge_between_tick_and_delegation_preserves_anchor(streaming, tmp_path, cum):
+    from device.plant_limits import CumulativeAzTracker
     from device.rotation_calibration import CalibrationSession
     from scripts.trajectory.faa_dof import HYPERION_06_000301
     from scripts.trajectory.observer import build_site
@@ -119,8 +121,15 @@ def test_nudge_between_tick_and_delegation_preserves_anchor(streaming, tmp_path)
         motion._on_tick(tick)
         event.set()
 
+    tracker = CumulativeAzTracker()
+    tracker.reset(cum_az_deg=cum, wrapped_az_deg=10)
     result = sc.track(
-        mount, motion.provider, stop_signal=event, tick_callback=on_tick, dry_run=True
+        mount,
+        motion.provider,
+        stop_signal=event,
+        tick_callback=on_tick,
+        dry_run=True,
+        az_tracker=tracker,
     )
     assert result.ok
     motion.nudge_target(2.0, -1.0)
@@ -131,9 +140,10 @@ def test_nudge_between_tick_and_delegation_preserves_anchor(streaming, tmp_path)
         targets=[(HYPERION_06_000301, 30, 40, 1000)],
         out_path=tmp_path / "calibration.json",
     )
-    # The actual anchor is (10, 20), even though the live target has
-    # already changed since the first tick.
-    assert session._delegate_provider_target(motion, 30, 40) == (20, 20, 30)
+    # The encoder is at (10, 20) regardless of cable datum and nudges.
+    assert session._delegate_provider_target(motion, 30, 40) == pytest.approx(
+        (20, 20, cum + 20)
+    )
 
 
 def test_writer_rechecks_sample_without_manager_or_provider_lock(

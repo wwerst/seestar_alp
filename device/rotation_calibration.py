@@ -1980,7 +1980,11 @@ class CalibrationSession:
                     vals = [float(v) for v in fields]
                     if all(math.isfinite(v) for v in vals):
                         cur_az, off_az, off_el = vals
-                        pred_cum = cur_az + _wrap_pm180(float(pred_az_wrapped) - cur_az)
+                        # Older status objects use a common azimuth datum.
+                        enc_az = getattr(st, "encoder_az_deg", None)
+                        if enc_az is None:
+                            enc_az = cur_az
+                        pred_cum = cur_az + _wrap_pm180(float(pred_az_wrapped) - enc_az)
                         return (
                             pred_cum - off_az,
                             float(pred_el) - off_el,

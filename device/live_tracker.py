@@ -1753,6 +1753,7 @@ class LiveTrackSession:
                 cur_cum_az,
                 time.time() + LATENCY_S,
                 absolute_mode=self.absolute_mode,
+                encoder_az=cur_az_wrapped,
             )
             pre = pre_check(
                 self._provider,

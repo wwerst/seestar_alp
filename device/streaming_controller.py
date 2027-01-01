@@ -35,9 +35,10 @@ from astropy.coordinates import EarthLocation
 
 from device.geometry import angular_separation_deg
 from device.plant_limits import AzimuthLimits, CumulativeAzTracker
-from device.reference_provider import ReferenceProvider
+from device.reference_provider import ReferenceProvider, reference_azimuth_offset
 from device.servo_core import AngleConv, AxisMode, MagFn, servo_tick
 from device.sun_safety import (
+    EncoderClock,
     SunSafetyLocked,
     is_sun_safe as _is_sun_safe,
     check_command_path,
@@ -123,6 +124,7 @@ class TickInfo:
     # Reference offsets, fixed at the start of tracking.
     anchor_az_deg: float | None = None
     anchor_el_deg: float | None = None
+    encoder_az_deg: float | None = None
 
 
 @dataclass
@@ -285,7 +287,7 @@ def track(
     - On each tick, samples `provider(t_now + latency_s)`, computes FF+FB
       command, clamps per-axis, issues `scope_speed_move(speed, angle,
       dur=TICK_CMD_DUR_S)`.
-    - Absolute mode aligns only whole azimuth turns, retaining pointing
+    - Absolute mode aligns the cable and encoder datums, retaining pointing
       error for feedback. Relative mode anchors both axes at engagement.
     - Explicitly stops on a transition to zero as well as on exit.
       Only real sessions persist their supplied cable tracker.
@@ -311,10 +313,12 @@ def track(
         sun_mount_frame = getattr(provider, "_mount_frame", None)
 
     # Measure initial position so cumulative-az tracker is anchored.
+    encoder_clock = EncoderClock()
     try:
-        alt0, az0_wrapped, _fw_t0 = measure_altaz_timed(
+        alt0, az0_wrapped, fw_t0 = measure_altaz_timed(
             cli, EarthLocation.from_geodetic(0, 0, 0)
         )
+        encoder_clock.observe(fw_t0, time.monotonic())
     except Exception as exc:
         _uninstall_sigint_handler(sigint_handler)
         return TrackResult(
@@ -385,11 +389,10 @@ def track(
             final_el_deg=cur_el,
             errors=[f"anchor sample failed: {exc}"],
         )
-    az_offset = cur_cum_az - ref_anchor.az_cum_deg
-    el_offset = cur_el - ref_anchor.el_deg
-    if absolute_mode:
-        az_offset = 360.0 * round(az_offset / 360.0)
-        el_offset = 0.0
+    az_offset = reference_azimuth_offset(
+        ref_anchor.az_cum_deg, cur_cum_az, az0_wrapped, absolute_mode=absolute_mode
+    )
+    el_offset = 0.0 if absolute_mode else cur_el - ref_anchor.el_deg
 
     if position_logger is not None:
         position_logger.set_phase("stream_track")
@@ -467,10 +470,11 @@ def track(
 
             # 1. Measure.
             try:
-                alt, az_wrapped, _fw_t = measure_altaz_timed(
+                alt, az_wrapped, fw_t = measure_altaz_timed(
                     cli,
                     EarthLocation.from_geodetic(0, 0, 0),
                 )
+                encoder_clock.observe(fw_t, time.monotonic())
             except Exception as exc:
                 errors.append(f"measure_altaz_timed failed: {exc}")
                 exit_reason = "mount_error"
@@ -648,7 +652,7 @@ def track(
                 else:
                     cmd_az, cmd_el = _sun_check_sky_azel(
                         sun_mount_frame,
-                        eff_ref_az % 360.0,
+                        (az_wrapped + err_az) % 360.0,
                         max(-90.0, min(90.0, float(eff_ref_el))),
                     )
                     sun_safe, sun_reason = _is_sun_safe(cmd_az, cmd_el, **options)
@@ -773,6 +777,7 @@ def track(
                             ref_stale=ref.stale,
                             anchor_az_deg=az_offset,
                             anchor_el_deg=el_offset,
+                            encoder_az_deg=az_wrapped,
                         )
                     )
                 except Exception:
