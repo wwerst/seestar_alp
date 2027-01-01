@@ -45,6 +45,11 @@ def _isolate_plant_limits_state(tmp_path_factory, monkeypatch):
     import device.plant_limits as plant_limits
 
     state_dir = tmp_path_factory.mktemp("plant_limits_state")
+    # The legacy travel file acquires a persistent .owner on first use.
+    # Tests must never claim an operator's real file for a simulated device.
+    limits = state_dir / "plant_limits.json"
+    limits.write_bytes(Path(plant_limits._LIMITS_JSON).read_bytes())
+    monkeypatch.setattr(plant_limits, "_LIMITS_JSON", str(limits))
     monkeypatch.setattr(
         plant_limits, "_STATE_JSON", str(state_dir / "plant_limits_state.json")
     )

@@ -80,6 +80,10 @@ def observer_site(telescope_id, *, alt_m=None):
         frame = None
     if frame is not None:
         lat, lon, height = frame.lat.deg, frame.lon.deg, frame.height.to_value("m")
+        if alt_m is not None and "init_alt" not in cfg:
+            # Older startup routines always populated a nominal 10 m. Prefer
+            # a measured height from the saved observer over that placeholder.
+            height = alt_m
     else:
         lat = cfg.get("init_lat", Config.init_lat)
         lon = cfg.get("init_long", Config.init_long)
