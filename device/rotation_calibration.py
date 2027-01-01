@@ -41,7 +41,6 @@ from typing import Any
 
 import numpy as np
 from astropy.coordinates import EarthLocation
-from scipy.optimize import least_squares
 
 from device.calibration_targets import (
     CalibrationTargetSpec,
@@ -49,7 +48,7 @@ from device.calibration_targets import (
     TargetKind,
 )
 from device.mount_client import get_mount_client
-from device.target_frame import MountFrame
+from device.target_frame import MountFrame, mount_rotation
 from scripts.trajectory.faa_dof import Landmark
 from scripts.trajectory.observer import ObserverSite, haversine_m
 
@@ -182,6 +181,31 @@ class RotationSolution:
     residual_rms_deg: float
     per_landmark: list[dict]
 
+    def validate_for_commit(self) -> None:
+        """Preview fits can lack redundancy, but promoted fits must predict
+        every omitted ray. Keep axis RMS for compatibility with old logs."""
+        if not all(
+            math.isfinite(x)
+            for x in (
+                self.yaw_deg,
+                self.pitch_deg,
+                self.roll_deg,
+                self.residual_rms_deg,
+            )
+        ):
+            raise ValueError("non-finite rotation or residual")
+        if len(self.per_landmark) < 2:
+            raise ValueError("need an independent validation sighting")
+        for i, row in enumerate(self.per_landmark, 1):
+            error = row.get("held_out_error_deg")
+            if error is None or not math.isfinite(error):
+                raise ValueError("need an independent validation sighting")
+            if error > MAX_HELD_OUT_ERROR_DEG:
+                raise ValueError(
+                    f"sighting {i} held-out sky error {error:.3f}° exceeds "
+                    f"{MAX_HELD_OUT_ERROR_DEG:g}°; check centering and repeat with wider spacing"
+                )
+
 
 # ---------- constants ------------------------------------------------
 
@@ -189,13 +213,16 @@ class RotationSolution:
 KEEP_MAX_AGE_S = 6 * 3600
 KEEP_MAX_DISTANCE_M = 10.0
 
-# Below this many sightings a 3-DOF (yaw/pitch/roll) fit is
-# ill-conditioned — with only two directions the roll about the
-# line-of-sight is effectively unobservable, so the solver invents a
-# spurious roll that extrapolates badly across the rest of the sky.
-# ``dof="auto"`` fits yaw-only below this threshold. Mirrors
-# ``device.nighttime_calibration.MIN_SIGHTINGS_FOR_APPLY``.
+# Two non-collinear rays determine a rotation. The third lets us test
+# each measurement against a fit which did not use that measurement.
 MIN_SIGHTINGS_FOR_3DOF = 3
+# Reject near-parallel and near-antipodal fits. For two noiseless unit rays
+# the second/first singular-value ratio is tan²(acute separation / 2).
+MIN_RAY_SPACING_DEG = 5.0
+MIN_DIRECTION_RATIO = math.tan(math.radians(MIN_RAY_SPACING_DEG / 2)) ** 2
+# Allow up to twice the CLI's traditional 0.5° axis RMS budget for the
+# worst *independent* sky prediction, including centering uncertainty.
+MAX_HELD_OUT_ERROR_DEG = 1.0
 
 _EARTH_R_M = 6_371_000.0
 
@@ -409,16 +436,17 @@ def predict_mount_azel(
     under the given rotation. With ``apply_refraction=True`` the el
     is lifted by the terrestrial-refraction correction so the
     prediction matches what the scope actually sees."""
-    mf = MountFrame.from_euler_deg(
-        yaw_deg=yaw_deg,
-        pitch_deg=pitch_deg,
-        roll_deg=roll_deg,
-        site=site,
+    # Refraction raises a local sky ray along the vertical, even when the
+    # mount is tilted. Apply it before the same rotation used by the slew.
+    az, el, slant = MountFrame.from_identity_enu(site).ecef_to_mount_azel(
+        landmark.ecef()
     )
-    az, el, slant = mf.ecef_to_mount_azel(landmark.ecef())
     if apply_refraction:
-        el = el + terrestrial_refraction_deg(slant)
-    return az, el, slant
+        el += terrestrial_refraction_deg(slant)
+    pred_az, pred_el = _predict_mount_azel_from_topo(
+        yaw_deg, pitch_deg, roll_deg, az, el
+    )
+    return pred_az, pred_el, slant
 
 
 def _topo_to_mount_azel(
@@ -431,21 +459,36 @@ def _topo_to_mount_azel(
     plate-solve targets where we already have ENU truth and just need
     to express it in the mount frame.
     """
-    az_r = math.radians(az_deg)
-    el_r = math.radians(el_deg)
-    cos_el = math.cos(el_r)
-    east = math.sin(az_r) * cos_el
-    north = math.cos(az_r) * cos_el
-    up = math.sin(el_r)
-    enu = np.array([east, north, up], dtype=np.float64)
-    mount = topo_to_mount @ enu
-    e, n, u = float(mount[0]), float(mount[1]), float(mount[2])
-    slant = math.sqrt(e * e + n * n + u * u)
-    if slant == 0.0:
-        return (0.0, 90.0)
-    az = (math.degrees(math.atan2(e, n)) + 360.0) % 360.0
-    el = math.degrees(math.asin(u / slant))
-    return az, el
+    return _azel(topo_to_mount @ _unit_ray(az_deg, el_deg))
+
+
+def _unit_ray(az_deg: float, el_deg: float) -> np.ndarray:
+    if not math.isfinite(az_deg) or not -90 <= el_deg <= 90:
+        raise ValueError("need finite directions with elevation between −90° and 90°")
+    az, el = math.radians(az_deg), math.radians(el_deg)
+    return np.array(
+        [math.sin(az) * math.cos(el), math.cos(az) * math.cos(el), math.sin(el)]
+    )
+
+
+def _azel(ray: np.ndarray) -> tuple[float, float]:
+    e, n, u = ray
+    return math.degrees(math.atan2(e, n)) % 360, math.degrees(
+        math.atan2(u, math.hypot(e, n))
+    )
+
+
+def _rotation_angles(r: np.ndarray) -> tuple[float, float, float]:
+    # Invert Ry(roll) Rx(pitch) Rz(yaw). At gimbal lock yaw and roll
+    # would no longer be independently identifiable.
+    if math.hypot(r[1, 0], r[1, 1]) < 1e-8:
+        raise ValueError("rotation cannot be represented with independent yaw and roll")
+    pitch = math.degrees(math.asin(max(-1.0, min(1.0, -float(r[1, 2])))))
+    yaw = math.degrees(math.atan2(float(r[1, 0]), float(r[1, 1])))
+    roll = math.degrees(math.atan2(float(r[0, 2]), float(r[2, 2])))
+    if not np.allclose(mount_rotation(yaw, pitch, roll), r, rtol=0, atol=1e-8):
+        raise ValueError("invalid mount rotation")
+    return yaw, pitch, roll
 
 
 def mount_frame_euler_deg(
@@ -466,22 +509,9 @@ def mount_frame_euler_deg(
         r = np.asarray(frame.topo_to_mount, dtype=np.float64)
         if r.shape != (3, 3) or not np.all(np.isfinite(r)):
             return None
-        # Row 1 of R is [cos(p)·sin(y), cos(p)·cos(y), -sin(p)]; column 2
-        # is [sin(r)·cos(p), -sin(p), cos(r)·cos(p)].
-        pitch = math.degrees(math.asin(max(-1.0, min(1.0, -float(r[1, 2])))))
-        yaw = math.degrees(math.atan2(float(r[1, 0]), float(r[1, 1])))
-        roll = math.degrees(math.atan2(float(r[0, 2]), float(r[2, 2])))
-        rebuilt = MountFrame.from_euler_deg(
-            yaw_deg=yaw,
-            pitch_deg=pitch,
-            roll_deg=roll,
-            site=frame.site,
-        ).topo_to_mount
-        if not np.allclose(rebuilt, r, atol=1e-9):
-            return None
+        return _rotation_angles(r)
     except Exception:  # noqa: BLE001 — seeding is best-effort
         return None
-    return yaw, pitch, roll
 
 
 # ---------- solver ---------------------------------------------------
@@ -496,117 +526,38 @@ def solve_rotation(
     roll_seed_deg: float = 0.0,
     dof: str = "auto",
 ) -> RotationSolution:
-    """Least-squares fit of a mount-frame rotation to the sightings.
+    """Use the same apparent sky directions for aiming and fitting.
 
-    ``dof``:
-      - ``"auto"`` (default): fit yaw only with fewer than
-        ``MIN_SIGHTINGS_FOR_3DOF`` (3) sightings — roll is unobservable
-        from one or two directions and a 3-DOF fit there produces a
-        spurious roll that extrapolates badly across the sky. With ≥3
-        sightings fit full 3-DOF (yaw, pitch, roll).
-      - ``"yaw"``: force yaw-only. Useful as a sanity check.
-      - ``"full"``: force 3-DOF even from one or two sightings (under-
-        determined but useful when the two sightings are known to be
-        well-separated, and for regression tests).
-
-    Residuals combine az and el errors with equal weight. The encoder
-    az reported by the mount is in [-180, 180) — we wrap-diff the
-    prediction against it to avoid 359° vs -1° issues. If the fit is
-    ill-conditioned the solver still returns; the caller should check
-    ``residual_rms_deg`` before trusting the result.
+    Recompute landmark directions for saved CLI data that predates the
+    refraction correction. Celestial coordinates are already apparent at
+    the time of the exposure.
     """
-    if len(sightings) < 1:
-        raise ValueError("need at least 1 sighting to solve")
-    if dof not in ("auto", "yaw", "full"):
-        raise ValueError(f"unknown dof mode: {dof!r}")
-
-    yaw_only = (dof == "yaw") or (
-        dof == "auto" and len(sightings) < MIN_SIGHTINGS_FOR_3DOF
+    pairs = []
+    for sighting in sightings:
+        az, el = sighting.true_az_deg, sighting.true_el_deg
+        if sighting.kind == TargetKind.FAA:
+            az, el, _ = sighting.target.resolve_true_altaz(site, _now_utc())
+        pairs.append((sighting.encoder_az_deg, sighting.encoder_el_deg, az, el))
+    solution = solve_rotation_from_pairs(
+        pairs,
+        yaw_seed_deg=yaw_seed_deg,
+        pitch_seed_deg=pitch_seed_deg,
+        roll_seed_deg=roll_seed_deg,
+        dof=dof,
     )
-
-    def _predict(
-        s: Sighting, yaw: float, pitch: float, roll: float
-    ) -> tuple[float, float]:
-        """Predict mount-frame ``(az, el)`` for one sighting under the
-        trial rotation. FAA targets predict from the landmark's ECEF
-        + the local observer (preserving the legacy refraction-after-
-        rotation behaviour); celestial/plate-solve sightings predict
-        from the (already-apparent) topocentric truth recorded at
-        sighting time."""
-        if s.target.kind == TargetKind.FAA and s.target.landmark is not None:
-            pred_az, pred_el, _ = predict_mount_azel(
-                yaw,
-                pitch,
-                roll,
-                site,
-                s.target.landmark,
-            )
-            return pred_az, pred_el
-        return _predict_mount_azel_from_topo(
-            yaw,
-            pitch,
-            roll,
-            s.true_az_deg,
-            s.true_el_deg,
+    for sighting, row in zip(sightings, solution.per_landmark, strict=True):
+        record = sighting_to_record(
+            sighting,
+            predicted_az_deg=row["predicted_az_deg"],
+            predicted_el_deg=row["predicted_el_deg"],
+            residual_az_deg=row["residual_az_deg"],
+            residual_el_deg=row["residual_el_deg"],
         )
-
-    def _resid(yaw: float, pitch: float, roll: float) -> np.ndarray:
-        out = np.empty(2 * len(sightings), dtype=np.float64)
-        for i, s in enumerate(sightings):
-            pred_az, pred_el = _predict(s, yaw, pitch, roll)
-            d_az = _wrap_pm180(_wrap_pm180(pred_az) - _wrap_pm180(s.encoder_az_deg))
-            d_el = pred_el - s.encoder_el_deg
-            out[2 * i] = d_az
-            out[2 * i + 1] = d_el
-        return out
-
-    if yaw_only:
-
-        def residuals(x: np.ndarray) -> np.ndarray:
-            return _resid(float(x[0]), pitch_seed_deg, roll_seed_deg)
-
-        x0 = np.array([yaw_seed_deg], dtype=np.float64)
-        result = least_squares(residuals, x0, method="lm")
-        yaw = float(result.x[0])
-        pitch, roll = pitch_seed_deg, roll_seed_deg
-    else:
-
-        def residuals(x: np.ndarray) -> np.ndarray:
-            return _resid(float(x[0]), float(x[1]), float(x[2]))
-
-        x0 = np.array(
-            [yaw_seed_deg, pitch_seed_deg, roll_seed_deg],
-            dtype=np.float64,
-        )
-        result = least_squares(residuals, x0, method="lm")
-        yaw, pitch, roll = [float(v) for v in result.x]
-
-    per_landmark: list[dict] = []
-    sq_sum = 0.0
-    n = 0
-    for s in sightings:
-        pred_az, pred_el = _predict(s, yaw, pitch, roll)
-        r_az = _wrap_pm180(_wrap_pm180(pred_az) - _wrap_pm180(s.encoder_az_deg))
-        r_el = pred_el - s.encoder_el_deg
-        per_landmark.append(
-            sighting_to_record(
-                s,
-                predicted_az_deg=float(pred_az),
-                predicted_el_deg=float(pred_el),
-                residual_az_deg=float(r_az),
-                residual_el_deg=float(r_el),
-            )
-        )
-        sq_sum += r_az * r_az + r_el * r_el
-        n += 2
-    rms = float(np.sqrt(sq_sum / n)) if n else 0.0
-    return RotationSolution(
-        yaw_deg=yaw,
-        pitch_deg=pitch,
-        roll_deg=roll,
-        residual_rms_deg=rms,
-        per_landmark=per_landmark,
-    )
+        # Retain the actual apparent directions passed to the solver.
+        record.pop("true_az_deg")
+        record.pop("true_el_deg")
+        row.update(record)
+    return solution
 
 
 def sighting_to_record(
@@ -693,45 +644,46 @@ def _predict_mount_azel_from_topo(
     true_az_deg: float,
     true_el_deg: float,
 ) -> tuple[float, float]:
-    """Predict mount-frame (az, el) for a celestial direction given a
-    rotation hypothesis. The true (az, el) is the topocentric direction
-    to a sky target (e.g. plate-solved (RA, Dec) → AltAz). This function
-    rotates the unit vector through ``topo_to_mount`` (the same rotation
-    the daytime path uses via :class:`MountFrame`) and reads back the
-    mount-frame az/el.
+    return _topo_to_mount_azel(
+        true_az_deg, true_el_deg, mount_rotation(yaw_deg, pitch_deg, roll_deg)
+    )
+
+
+def _fit_rotation(cross: np.ndarray, fixed_tilt: np.ndarray | None) -> np.ndarray:
+    """Best proper rotation for the sum of encoder × sky outer products.
+
+    This minimizes summed squared unit-vector error. A degree of azimuth
+    automatically carries less weight near zenith. The SVD closed form
+    avoids local minima or dependence on the initial guess.
     """
-    az_r = math.radians(true_az_deg)
-    el_r = math.radians(true_el_deg)
-    # Topocentric ENU unit vector. `az` measured east-of-north so x=east,
-    # y=north, z=up.
-    cos_el = math.cos(el_r)
-    east = math.sin(az_r) * cos_el
-    north = math.cos(az_r) * cos_el
-    up = math.sin(el_r)
-    # Apply topo_to_mount (yaw → pitch → roll); inline so we don't import
-    # MountFrame and its observer-site dependency for what is otherwise
-    # a pure rotation. Matches `MountFrame.from_euler_deg` exactly.
-    cy, sy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
-    cp, sp = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
-    cr, sr = math.cos(math.radians(roll_deg)), math.sin(math.radians(roll_deg))
-    # yaw about up
-    e1 = cy * east - sy * north
-    n1 = sy * east + cy * north
-    u1 = up
-    # pitch about east
-    e2 = e1
-    n2 = cp * n1 - sp * u1
-    u2 = sp * n1 + cp * u1
-    # roll about north
-    e3 = cr * e2 + sr * u2
-    n3 = n2
-    u3 = -sr * e2 + cr * u2
-    slant = math.sqrt(e3 * e3 + n3 * n3 + u3 * u3)
-    if slant == 0.0:
-        return (0.0, 90.0)
-    pred_az = (math.degrees(math.atan2(e3, n3)) + 360.0) % 360.0
-    pred_el = math.degrees(math.asin(u3 / slant))
-    return pred_az, pred_el
+    if fixed_tilt is not None:
+        # Undo the prior tilt and solve only the planar rotation.
+        c = fixed_tilt.T @ cross
+        x, y = c[0, 0] + c[1, 1], c[1, 0] - c[0, 1]
+        if math.hypot(x, y) < 1e-8:
+            raise ValueError("yaw cannot be determined from these sightings")
+        return fixed_tilt @ mount_rotation(math.degrees(math.atan2(y, x)), 0, 0)
+
+    try:
+        u, singular, vt = np.linalg.svd(cross)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("rotation fit did not converge") from exc
+    if (
+        not np.all(np.isfinite(singular))
+        or singular[0] < 1e-8
+        or singular[1] < MIN_DIRECTION_RATIO * singular[0]
+    ):
+        raise ValueError(
+            "insufficient independent sky directions; choose wider spacing"
+        )
+    # Kabsch correction: exclude the mirror solution at a sign reversal.
+    if np.linalg.det(u @ vt) < 0:
+        u[:, -1] *= -1
+    return u @ vt
+
+
+def _sky_error_deg(a: np.ndarray, b: np.ndarray) -> float:
+    return math.degrees(math.atan2(np.linalg.norm(np.cross(a, b)), a @ b))
 
 
 def solve_rotation_from_pairs(
@@ -742,70 +694,51 @@ def solve_rotation_from_pairs(
     roll_seed_deg: float = 0.0,
     dof: str = "auto",
 ) -> RotationSolution:
-    """Least-squares fit of yaw/pitch/roll to ``(encoder_az, encoder_el,
-    true_az, true_el)`` pairs.
+    """Fit (encoder az, encoder el, sky az, sky el) direction pairs.
 
-    Mirrors :func:`solve_rotation` but skips the landmark-ECEF round-trip
-    so the celestial nighttime path can plug in topocentric (az, el) it
-    already converted from plate-solved (RA, Dec). The math is identical:
-    rotate the true direction through the trial rotation, compare against
-    the encoder reading, fit by Levenberg-Marquardt.
-
-    The returned ``per_landmark`` list is repurposed for celestial
-    sightings — the dicts have a ``kind: "platesolve"`` key plus the
-    encoder + true az/el plus residuals. Records do **not** include
-    landmark-specific fields (``oas``, ``height_amsl_m``, ``slant_m``);
-    callers should treat the field set as a superset variant.
+    Auto mode retains the seed tilt below three observations. Full mode
+    permits an explicit two-point preview without a validation direction.
     """
-    if len(pairs) < 1:
+    if not pairs:
         raise ValueError("need at least 1 sighting to solve")
     if dof not in ("auto", "yaw", "full"):
         raise ValueError(f"unknown dof mode: {dof!r}")
+    if not all(math.isfinite(x) for x in (yaw_seed_deg, pitch_seed_deg, roll_seed_deg)):
+        raise ValueError("non-finite rotation seed")
 
-    yaw_only = (dof == "yaw") or (dof == "auto" and len(pairs) < MIN_SIGHTINGS_FOR_3DOF)
-
-    def _resid(yaw: float, pitch: float, roll: float) -> np.ndarray:
-        out = np.empty(2 * len(pairs), dtype=np.float64)
-        for i, (enc_az, enc_el, true_az, true_el) in enumerate(pairs):
-            pred_az, pred_el = _predict_mount_azel_from_topo(
-                yaw, pitch, roll, true_az, true_el
-            )
-            d_az = _wrap_pm180(_wrap_pm180(pred_az) - _wrap_pm180(enc_az))
-            d_el = pred_el - enc_el
-            out[2 * i] = d_az
-            out[2 * i + 1] = d_el
-        return out
-
+    yaw_only = dof == "yaw" or (dof == "auto" and len(pairs) < MIN_SIGHTINGS_FOR_3DOF)
+    tilt = mount_rotation(0, pitch_seed_deg, roll_seed_deg) if yaw_only else None
+    sky = np.array([_unit_ray(az, el) for _, _, az, el in pairs])
+    enc = np.array([_unit_ray(az, el) for az, el, _, _ in pairs])
+    cross = enc.T @ sky
+    rotation = _fit_rotation(cross, tilt)
+    yaw, pitch, roll = _rotation_angles(rotation)
     if yaw_only:
-
-        def residuals(x: np.ndarray) -> np.ndarray:
-            return _resid(float(x[0]), pitch_seed_deg, roll_seed_deg)
-
-        x0 = np.array([yaw_seed_deg], dtype=np.float64)
-        result = least_squares(residuals, x0, method="lm")
-        yaw = float(result.x[0])
+        # Preserve the exact prior values, including zeros, across a refit.
         pitch, roll = pitch_seed_deg, roll_seed_deg
-    else:
+        planar = tilt.T @ rotation
+        yaw = math.degrees(math.atan2(planar[1, 0], planar[0, 0]))
+    yaw = _wrap_pm180(yaw)
+    if (
+        yaw_only
+        and len(pairs) >= 2
+        and max(_sky_error_deg(sky[0], ray) for ray in sky[1:]) < MIN_RAY_SPACING_DEG
+    ):
+        raise ValueError("need two distinct sky directions; choose wider spacing")
 
-        def residuals(x: np.ndarray) -> np.ndarray:
-            return _resid(float(x[0]), float(x[1]), float(x[2]))
-
-        x0 = np.array(
-            [yaw_seed_deg, pitch_seed_deg, roll_seed_deg],
-            dtype=np.float64,
-        )
-        result = least_squares(residuals, x0, method="lm")
-        yaw, pitch, roll = [float(v) for v in result.x]
-
-    per_record: list[dict] = []
+    per_record = []
     sq_sum = 0.0
-    n = 0
-    for enc_az, enc_el, true_az, true_el in pairs:
-        pred_az, pred_el = _predict_mount_azel_from_topo(
-            yaw, pitch, roll, true_az, true_el
-        )
-        r_az = _wrap_pm180(_wrap_pm180(pred_az) - _wrap_pm180(enc_az))
+    for i, (enc_az, enc_el, true_az, true_el) in enumerate(pairs):
+        predicted = rotation @ sky[i]
+        pred_az, pred_el = _azel(predicted)
+        r_az = _wrap_pm180(pred_az - enc_az)
         r_el = pred_el - enc_el
+        # Each held-out prediction uses only the other pairs. Recheck
+        # rank on each fold so repeated sightings cannot fake redundancy.
+        held_out = None
+        if len(pairs) >= (2 if yaw_only else MIN_SIGHTINGS_FOR_3DOF):
+            other = _fit_rotation(cross - np.outer(enc[i], sky[i]), tilt)
+            held_out = _sky_error_deg(other @ sky[i], enc[i])
         per_record.append(
             {
                 "kind": "platesolve",
@@ -813,21 +746,17 @@ def solve_rotation_from_pairs(
                 "encoder_el_deg": float(enc_el),
                 "true_az_deg": float(true_az),
                 "true_el_deg": float(true_el),
-                "predicted_az_deg": float(pred_az),
-                "predicted_el_deg": float(pred_el),
+                "predicted_az_deg": pred_az,
+                "predicted_el_deg": pred_el,
                 "residual_az_deg": float(r_az),
                 "residual_el_deg": float(r_el),
+                "sky_error_deg": _sky_error_deg(predicted, enc[i]),
+                "held_out_error_deg": held_out,
             }
         )
         sq_sum += r_az * r_az + r_el * r_el
-        n += 2
-    rms = float(np.sqrt(sq_sum / n)) if n else 0.0
     return RotationSolution(
-        yaw_deg=yaw,
-        pitch_deg=pitch,
-        roll_deg=roll,
-        residual_rms_deg=rms,
-        per_landmark=per_record,
+        yaw, pitch, roll, math.sqrt(sq_sum / (2 * len(pairs))), per_record
     )
 
 
@@ -855,6 +784,10 @@ def write_calibration(
     ``rotation_platesolve`` when the records are all of one non-FAA kind.
     Callers can override explicitly when they want a specific tag.
     """
+    # Keep the raw writer usable for legacy, externally supplied rotations
+    # while gating all fits produced by these solvers.
+    if any("held_out_error_deg" in r for r in sol.per_landmark):
+        sol.validate_for_commit()
     if calibration_method is None:
         calibration_method = _infer_calibration_method(landmark_records)
     payload = {
@@ -1080,6 +1013,8 @@ class CalibrationSession:
         self._phase = "init"
         self._target_idx = 0
         self._sightings: list[Sighting] = []
+        self._sightings_gen = 0
+        self._solution_gen = 0
         self._solution: RotationSolution | None = None
         self._target_az: float | None = None
         self._target_el: float | None = None
@@ -1477,10 +1412,15 @@ class CalibrationSession:
           sighting and surface ``last_platesolve_error`` so the UI can
           let the user retry.
         """
+        motion = self._motion_delegate()
+        if motion is not None and not motion.is_settled(threshold_deg=0.05, ticks=4):
+            with self._lock:
+                self._errors.append("cannot sight: wait for the mount to settle")
+            return
         self._poll_encoder_nonfatal(cli)
         with self._lock:
             if self._encoder_az is None or self._encoder_el is None:
-                self._errors.append("cannot sight: no encoder read yet")
+                self._errors.append("cannot sight: fresh encoder read failed")
                 return
             if not (0 <= self._target_idx < len(self.target_specs)):
                 return
@@ -1525,6 +1465,11 @@ class CalibrationSession:
             saz, sel = ts.sigma_az_el_deg()
             sigma_az = saz
             sigma_el = sel
+        if not math.isfinite(true_az) or not -90 <= true_el <= 90:
+            with self._lock:
+                self._errors.append("cannot sight: invalid reference direction")
+                self._phase = "nudging"
+            return
         # Wrap az to match the encoder convention so residual math
         # doesn't trip on the ±180 boundary.
         true_az_wrapped = ((float(true_az) + 180.0) % 360.0) - 180.0
@@ -1539,11 +1484,13 @@ class CalibrationSession:
             sigma_az_deg=sigma_az,
             sigma_el_deg=sigma_el,
         )
-        # Pre-compute / refresh the per-sighting sigma if the spec
-        # carries enough info (FAA accuracy class). This is also done
-        # by ``ts.sigma_az_el_deg()`` above; carry through to Sighting.
         with self._lock:
+            if self._stop_evt.is_set():
+                return
             self._sightings.append(s)
+            self._sightings_gen += 1
+            gen = self._sightings_gen
+            self._solution = None
             sightings = list(self._sightings)
             next_idx = self._target_idx + 1
             self._last_platesolve_error = None
@@ -1558,9 +1505,14 @@ class CalibrationSession:
                 pitch_seed_deg=seed_pitch,
                 roll_seed_deg=seed_roll,
             )
+            if len(sightings) >= 2:
+                sol.validate_for_commit()
             with self._lock:
+                if gen != self._sightings_gen or self._stop_evt.is_set():
+                    return
                 self._solution = sol
-        except ValueError as exc:
+                self._solution_gen = gen
+        except Exception as exc:
             with self._lock:
                 self._errors.append(f"solve_rotation failed: {exc}")
 
@@ -1570,7 +1522,8 @@ class CalibrationSession:
             self._set_phase("review")
         else:
             self._slew_to_target(cli, next_idx)
-            self._set_phase("nudging")
+            if not self._stop_evt.is_set():
+                self._set_phase("nudging")
 
     def _capture_and_solve(
         self,
@@ -1661,24 +1614,32 @@ class CalibrationSession:
             self._set_phase("review")
         else:
             self._slew_to_target(cli, next_idx)
-            self._set_phase("nudging")
+            if not self._stop_evt.is_set():
+                self._set_phase("nudging")
 
     def _on_commit(self) -> None:
         with self._lock:
             sol = self._solution
-            sightings = list(self._sightings)
-        if sol is None or len(sightings) < 2:
-            with self._lock:
+            if len(self._sightings) < 2:
                 self._errors.append("cannot commit: need ≥ 2 sightings")
-            return
-        try:
-            write_calibration(self.out_path, sol, self.site, sol.per_landmark)
-        except Exception as exc:
-            with self._lock:
+                return
+            if (
+                sol is None
+                or self._solution_gen != self._sightings_gen
+                or len(sol.per_landmark) != len(self._sightings)
+                or self._stop_evt.is_set()
+            ):
+                self._errors.append(
+                    "cannot commit: no valid fit for the latest sightings"
+                )
+                return
+            try:
+                write_calibration(self.out_path, sol, self.site, sol.per_landmark)
+            except Exception as exc:
                 self._errors.append(f"write_calibration failed: {exc}")
                 self._phase = "error"
-            return
-        self._set_phase("committed")
+                return
+            self._phase = "committed"
 
     def _slew_to_target(self, cli, idx: int) -> None:
         """Drive the mount to the predicted encoder (az, el) for
@@ -1733,18 +1694,10 @@ class CalibrationSession:
                     self._phase = "error"
                 self._stop_evt.set()
                 return
-            if ts.kind == TargetKind.FAA and ts.landmark is not None:
-                # FAA: predict mount-frame az/el via prior_frame from
-                # the landmark's ECEF (legacy behaviour preserves the
-                # refraction-after-rotation convention).
-                pred_az, pred_el, _ = prior_frame.ecef_to_mount_azel(ts.landmark.ecef())
-            else:
-                # CELESTIAL — rotate the topocentric apparent (az, el)
-                # through ``prior_frame.topo_to_mount`` to get
-                # mount-frame (az, el).
-                pred_az, pred_el = _topo_to_mount_azel(
-                    true_az, true_el, prior_frame.topo_to_mount
-                )
+            # FAA and celestial truth are both apparent local sky rays.
+            pred_az, pred_el = _topo_to_mount_azel(
+                true_az, true_el, prior_frame.topo_to_mount
+            )
         pred_az_wrapped = ((pred_az + 180.0) % 360.0) - 180.0
 
         # Pre-flight sun-avoidance. Uses the *true* topocentric (az, el)
@@ -2064,14 +2017,16 @@ class CalibrationSession:
                 cli,
                 EarthLocation.from_geodetic(0, 0, 0),
             )
+            if not math.isfinite(az) or not -90 <= alt <= 90:
+                return None, None
             return float(alt), float(az)
         except Exception:
             return None, None
 
     def _poll_encoder_nonfatal(self, cli) -> None:
         el, az = self._read_encoder_nonfatal(cli)
-        if el is None or az is None:
-            return
+        # A failed read explicitly invalidates the old pose. It can never
+        # be paired with a new image or another landmark's sky direction.
         with self._lock:
             self._encoder_az = az
             self._encoder_el = el

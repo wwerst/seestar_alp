@@ -331,6 +331,8 @@ class NighttimeCalibrationSession:
         """
         if encoder_az_deg is None or encoder_el_deg is None:
             raise ValueError("encoder_az_deg and encoder_el_deg are required")
+        if not math.isfinite(encoder_az_deg) or not math.isfinite(encoder_el_deg):
+            raise ValueError("encoder coordinates must be finite")
         if encoder_el_deg < MIN_SIGHTING_ALTITUDE_DEG:
             raise ValueError(
                 f"encoder el {encoder_el_deg:.2f}° below "
@@ -342,6 +344,8 @@ class NighttimeCalibrationSession:
                 f"{MAX_SIGHTING_ALTITUDE_DEG:.0f}° (az ill-conditioned at zenith)"
             )
         with self._lock:
+            if not self._active:
+                raise RuntimeError("calibration stopped")
             if self._pending is not None and self._pending.status in (
                 "queued",
                 "solving",
@@ -418,11 +422,14 @@ class NighttimeCalibrationSession:
                     "fit is still updating for the latest sightings; "
                     "retry apply in a moment"
                 )
+            if not self._active or self._pending is not None:
+                raise ValueError("calibration stopped or capture still in progress")
             sol = self._solution
-            sightings_snapshot = list(self._sightings)
-        payload = self._build_payload(sol, sightings_snapshot)
-        write_atomic_json(self.out_path, payload, indent=2)
-        with self._lock:
+            sol.validate_for_commit()
+            # Keep generation validation and atomic promotion in one
+            # critical section. A removal must not overtake this write.
+            payload = self._build_payload(sol, self._sightings)
+            write_atomic_json(self.out_path, payload, indent=2)
             self._phase = "committed"
 
     # ---------- internals ----------
@@ -500,6 +507,22 @@ class NighttimeCalibrationSession:
             self._record_failure(pending, f"radec→azel failed: {exc}")
             return
 
+        if (
+            not all(
+                math.isfinite(value)
+                for value in (
+                    true_az,
+                    true_el,
+                    solve_result.ra_deg,
+                    solve_result.dec_deg,
+                    solve_result.position_angle_deg,
+                )
+            )
+            or not -90 <= true_el <= 90
+            or not -90 <= solve_result.dec_deg <= 90
+        ):
+            self._record_failure(pending, "invalid solved coordinates")
+            return
         sighting = NighttimeSighting(
             encoder_az_deg=pending.encoder_az_deg,
             encoder_el_deg=pending.encoder_el_deg,
@@ -572,17 +595,21 @@ class NighttimeCalibrationSession:
                     for s in sightings
                 ],
             )
+            if len(sightings) >= self.min_sightings:
+                sol.validate_for_commit()
         except Exception as exc:
             with self._lock:
-                self._errors.append(f"refit failed: {exc}")
                 # Drop the previous solution so a subsequent apply() cannot
                 # persist a stale rotation stamped with the (now larger)
                 # n_sightings. apply() refuses when _solution is None.
                 # Skipped when the list changed meanwhile: the newer refit
                 # owns the solution.
                 if self._sightings_gen == gen:
+                    self._errors.append(f"refit failed: {exc}")
                     self._solution = None
                     self._solution_gen = gen
+                    if self._active:
+                        self._phase = "fit_pending"
             return
         with self._lock:
             if self._sightings_gen != gen:

@@ -1366,3 +1366,44 @@ def test_failed_daytime_stop_surfaces_in_status(monkeypatch, tmp_path):
     session._run()
     assert session.status().phase == "error"
     assert any("203" in error for error in session.status().errors)
+
+
+def test_sight_invalidates_cached_encoder_after_failed_poll(monkeypatch, tmp_path):
+    site = _site()
+    cli = _FakeCli()
+    _install_fakes(monkeypatch, cli, neutralise_sun=True)
+    session = CalibrationSession(
+        1, _targets(site), site, out_path=tmp_path / "cal.json"
+    )
+    session._poll_encoder_nonfatal(cli)
+    assert session.status().encoder_az_deg == 0.0
+    monkeypatch.setattr(session, "_read_encoder_nonfatal", lambda cli: (None, None))
+    session._on_sight(cli)
+    status = session.status()
+    assert status.encoder_az_deg is None and status.encoder_el_deg is None
+    assert not session._sightings
+    assert status.target_idx == 0
+    assert "fresh encoder" in status.errors[-1]
+
+
+def test_failed_daytime_refit_cannot_promote_previous_fit(monkeypatch, tmp_path):
+    site = _site()
+    cli = _FakeCli()
+    rc = _install_fakes(monkeypatch, cli, neutralise_sun=True)
+    out = tmp_path / "cal.json"
+    out.write_text("known-good")
+    session = CalibrationSession(1, _targets(site), site, out_path=out, dry_run=True)
+    session._slew_to_target(cli, 0)
+    session._on_sight(cli)
+    assert session.status().solution is not None
+
+    def broken(*args, **kwargs):
+        assert session.status().solution is None
+        raise ValueError("failed fit")
+
+    monkeypatch.setattr(rc, "solve_rotation", broken)
+    session._on_sight(cli)
+    assert session.status().solution is None
+    session._on_commit()
+    assert "latest sightings" in session.status().errors[-1]
+    assert out.read_text() == "known-good"

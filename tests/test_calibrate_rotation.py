@@ -988,3 +988,24 @@ def test_nudge_loop_refuses_unsafe_nudge_without_moving(monkeypatch):
     assert moves == [], "unsafe nudge must not command the mount"
     # 'ok' records the (unmoved) encoder.
     assert rec == (10.0, 20.0)
+
+
+def test_terrestrial_refraction_applied_before_tilt():
+    from device.rotation_calibration import _topo_to_mount_azel, predict_mount_azel
+
+    site = build_site(**DOCKWEILER)
+    lm = HYPERION_06_000301
+    az, el, slant = MountFrame.from_identity_enu(site).ecef_to_mount_azel(lm.ecef())
+    tilt = MountFrame.from_euler_deg(25, -8, 14, site=site)
+    expected = _topo_to_mount_azel(
+        az, el + terrestrial_refraction_deg(slant), tilt.topo_to_mount
+    )
+    pred = predict_mount_azel(25, -8, 14, site, lm)
+    assert pred[:2] == pytest.approx(expected, abs=1e-10)
+
+
+def test_yaw_only_commit_refuses_the_same_landmark_twice():
+    site = build_site(**DOCKWEILER)
+    pair = _synth_sighting(HYPERION_06_000301, site, 15, 0, 0)
+    with pytest.raises(ValueError, match="distinct"):
+        solve_rotation([pair, pair], site)

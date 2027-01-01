@@ -1360,3 +1360,68 @@ def test_auto_handoff_requires_same_active_session_and_clean_manual_stop(
     auto.start(99, runner, motion_id="current")
     assert manual_stop.is_set()
     assert started.is_set()
+
+
+@pytest.mark.parametrize(
+    "dirs",
+    [
+        [(0, 30)] * 3,
+        [(0, 30), (359.95, 30), (0.05, 30)],
+        [(0, 30), (90, 30), (90, 30)],
+        [(0, 30), (180, -30), (180, -30)],
+    ],
+)
+def test_full_fit_requires_independent_rays_in_each_fold(dirs):
+    # Including the audit case that previously produced zero-RMS fits
+    # disagreeing by 47.5 degrees when given different initial rolls.
+    for roll in (0, 40):
+        with pytest.raises(ValueError, match="independent sky"):
+            solve_rotation_from_pairs([(*d, *d) for d in dirs], roll_seed_deg=roll)
+
+
+def test_outlier_cannot_replace_good_night_calibration(tmp_path, monkeypatch):
+    session = _session_with_sightings(tmp_path, monkeypatch, _FOUR_DIRS[:3])
+    session.apply()
+    original = session.out_path.read_bytes()
+    assert all(
+        row["held_out_error_deg"] < 1e-6 for row in session.status().fit["per_record"]
+    )
+
+    bad = tmp_path / "bad.jpg"
+    bad.touch()
+    session.plate_solver.add(
+        bad,
+        SolveResult(
+            ra_deg=320, dec_deg=50, fov_x_deg=1.27, fov_y_deg=0.71, position_angle_deg=0
+        ),
+    )
+    session.capture_sighting(bad, 320, 52)
+    assert _wait_for(lambda: session.status().pending is None)
+    assert "held-out sky error" in session.status().errors[-1]
+    with pytest.raises(ValueError, match="no solution"):
+        session.apply()
+    assert session.out_path.read_bytes() == original
+    session.remove_sighting(3)
+    session.apply()
+
+
+def test_capture_rejects_invalid_encoder_and_inactive_session(tmp_path):
+    session = _make_session(tmp_path, FakePlateSolver({}))
+    with pytest.raises(ValueError, match="finite"):
+        session.capture_sighting(None, float("nan"), 40)
+    session.stop()
+    with pytest.raises(RuntimeError, match="stopped"):
+        session.capture_sighting(None, 20, 40)
+
+
+def test_distant_seed_and_high_elevation_use_spherical_fit():
+    from device.rotation_calibration import _predict_mount_azel_from_topo
+
+    truth = (179.9, 3.2, -7.4)
+    dirs = [(359.95, 20), (90, 89.99), (160, 50), (250, 15)]
+    sol = solve_rotation_from_pairs(
+        [(*_predict_mount_azel_from_topo(*truth, *d), *d) for d in dirs]
+    )
+    assert (sol.yaw_deg, sol.pitch_deg, sol.roll_deg) == pytest.approx(truth)
+    assert max(row["sky_error_deg"] for row in sol.per_landmark) < 1e-8
+    sol.validate_for_commit()
