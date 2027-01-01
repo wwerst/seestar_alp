@@ -47,7 +47,7 @@ from device.calibration_targets import (
     PlateSolveOutcome,
     TargetKind,
 )
-from device.mount_client import get_mount_client
+from device.mount_client import get_mount_client, motion_session
 from device.target_frame import MountFrame, mount_rotation
 from scripts.trajectory.faa_dof import Landmark
 from scripts.trajectory.observer import ObserverSite, haversine_m
@@ -897,6 +897,127 @@ class CalibrationStatus:
     targets: list[dict] | None = None
 
 
+def _check_calibration_path(
+    telescope_id,
+    frame,
+    start_el,
+    start_az,
+    target_az,
+    target_el,
+    *,
+    check_seed=False,
+    limits=None,
+    tracker=None,
+):
+    """Use the planned cable turn for direct moves, shortest turn for jogs."""
+    from device.live_tracker import LiveTrackSession
+
+    if (
+        start_el is None
+        or start_az is None
+        or not math.isfinite(start_az)
+        or not -90 <= start_el <= 90
+    ):
+        raise ValueError("pre-slew path could not be verified (encoder read failed)")
+    if not math.isfinite(target_az) or not -90 <= target_el <= 90:
+        raise ValueError("invalid calibration target")
+    # A seeded plate solve is ambiguous. Protect both the raw seed and
+    # the encoder direction, as in the endpoint check.
+    frames = (
+        (MountFrame.from_identity_enu(frame.site), frame) if check_seed else (frame,)
+    )
+    for candidate in frames:
+        ok, reason = LiveTrackSession._preslew_path_sun_safe(
+            candidate,
+            start_az,
+            start_el,
+            target_az,
+            target_el,
+            telescope_id=telescope_id,
+            az_limits=limits,
+            az_tracker=tracker,
+        )
+        if not ok:
+            raise ValueError(reason)
+
+
+def move_calibration_target(
+    cli,
+    telescope_id: int,
+    frame: MountFrame,
+    target_az: float,
+    target_el: float,
+    *,
+    tolerance_deg: float,
+    check_seed: bool = False,
+    stop_signal: threading.Event | None = None,
+) -> tuple[float, float]:
+    """Execute a direct calibration move inside the caller's motion session.
+
+    Use one fresh pose, one physical device and one cable datum for both
+    preflight and planning. Report success only after a checked arrival.
+    Returns measured (elevation, azimuth) in encoder coordinates.
+    """
+    from device.plant_limits import AzimuthLimits, CumulativeAzTracker
+    from device.velocity_controller import measure_altaz_timed, move_to_ff
+
+    loc = EarthLocation.from_geodetic(
+        frame.site.lon_deg, frame.site.lat_deg, frame.site.alt_m
+    )
+    try:
+        cur_el, cur_az, _ = measure_altaz_timed(cli, loc)
+    except Exception as exc:
+        raise ValueError(
+            f"pre-slew path could not be verified (encoder read failed): {exc}"
+        ) from exc
+    limits = AzimuthLimits.for_telescope(telescope_id)
+    if limits is None:
+        raise ValueError(f"missing travel limits for telescope {telescope_id}")
+    tracker = CumulativeAzTracker.for_telescope(telescope_id, cur_az, limits=limits)
+    limits = tracker.effective_limits(limits)
+    if not (
+        limits.el_usable_down_deg <= cur_el <= limits.el_usable_up_deg
+        and limits.el_usable_down_deg <= target_el <= limits.el_usable_up_deg
+    ):
+        raise ValueError("calibration move outside usable elevation range")
+    _check_calibration_path(
+        telescope_id,
+        frame,
+        cur_el,
+        cur_az,
+        target_az,
+        target_el,
+        check_seed=check_seed,
+        limits=limits,
+        tracker=tracker,
+    )
+    el, az, stats = move_to_ff(
+        cli,
+        target_az_deg=target_az,
+        target_el_deg=target_el,
+        cur_az_deg=cur_az,
+        cur_el_deg=cur_el,
+        loc=loc,
+        tag="[calibrate]",
+        mount_frame=frame,
+        az_limits=limits,
+        az_tracker=tracker,
+        el_min_deg=limits.el_usable_down_deg,
+        el_max_deg=limits.el_usable_up_deg,
+        arrive_tolerance_deg=tolerance_deg,
+        stop_signal=stop_signal,
+    )
+    tracker.update(az)
+    tracker.save()
+    if not (
+        stats.get("converged")
+        and abs(_wrap_pm180(az - target_az)) <= tolerance_deg
+        and abs(el - target_el) <= tolerance_deg
+    ):
+        raise RuntimeError("calibration move did not converge at the requested target")
+    return el, az
+
+
 class CalibrationSession:
     """Thread-backed calibration run. Mirrors LiveTrackSession: spawn
     a daemon worker, expose `start/stop/is_alive/status`, accept
@@ -910,8 +1031,8 @@ class CalibrationSession:
          re-issues `move_to_ff` against the updated encoder target
          and reads the encoder back.
       3. Operator posts `/sight`; the session records the current
-         encoder as a Sighting, refits (yaw-only for 1, full 3-DOF
-         for ≥2), and auto-advances to the next landmark.
+         encoder as a Sighting, refits (yaw-only below 3, full 3-DOF
+         for ≥3), and auto-advances to the next landmark.
 
     The session ignores repeat commands that are queued faster than
     the mount can execute them (nudge coalescing keeps the latest
@@ -1008,6 +1129,8 @@ class CalibrationSession:
         self._stop_evt = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._delegate = None
+        self._owner_selected = False
 
         # Mutable state protected by _lock.
         self._phase = "init"
@@ -1194,6 +1317,8 @@ class CalibrationSession:
     # ---------- command posts ----------
 
     def nudge(self, d_az_deg: float, d_el_deg: float) -> None:
+        if not math.isfinite(d_az_deg) or not math.isfinite(d_el_deg):
+            raise ValueError("nudge must be finite")
         d_az = max(-MAX_NUDGE_PER_CMD_DEG, min(MAX_NUDGE_PER_CMD_DEG, float(d_az_deg)))
         d_el = max(-MAX_NUDGE_PER_CMD_DEG, min(MAX_NUDGE_PER_CMD_DEG, float(d_el_deg)))
         self._queue.put(_Command("nudge", {"d_az": d_az, "d_el": d_el}))
@@ -1215,65 +1340,87 @@ class CalibrationSession:
     # ---------- worker thread ----------
 
     def _run(self) -> None:
-        cli = None
+        from device.velocity_controller import (
+            MotionCancelled,
+            ensure_scenery_mode,
+            set_tracking,
+            stop_motion,
+        )
+
         try:
-            cli = self._connect_mount()
-            if self._stop_evt.is_set():
-                return
-            self._set_phase("slewing")
-            self._slew_to_target(cli, 0)
-            if self._stop_evt.is_set():
-                return
-            self._set_phase("nudging")
-            self._process_loop(cli)
-        except Exception as exc:  # noqa: BLE001 — surface any worker failure
-            with self._lock:
-                self._errors.append(f"worker crashed: {exc}")
-                self._phase = "error"
+            cli = get_mount_client(
+                self.telescope_id, host=self._alpaca_host, port=self._alpaca_port
+            )
+            self._delegate = self._motion_delegate()
+            self._owner_selected = True
+            direct = self._delegate is None and not self.dry_run
+            with motion_session(cli, enabled=direct):
+                try:
+                    if self._stop_evt.is_set():
+                        return
+                    if direct:
+                        ensure_scenery_mode(cli, stop_signal=self._stop_evt)
+                        if self._stop_evt.is_set():
+                            return
+                        set_tracking(cli, False)
+                    self._set_phase("slewing")
+                    self._slew_to_target(cli, 0)
+                    if self._stop_evt.is_set():
+                        return
+                    self._set_phase("nudging")
+                    self._process_loop(cli)
+                finally:
+                    if direct:
+                        stop_motion(cli, telescope_id=self.telescope_id, dur_sec=0)
+        except MotionCancelled:
+            self._stop_evt.set()
+        except Exception as exc:
+            self._fail_motion(f"calibration failed: {exc}")
         finally:
             if self._stop_evt.is_set():
                 with self._lock:
                     if self._phase not in ("committed", "error"):
                         self._phase = "cancelled"
-            if cli is not None and not self.dry_run:
-                from device.velocity_controller import MotionCommandError, stop_motion
 
-                try:
-                    stop_motion(cli, telescope_id=self.telescope_id, dur_sec=0)
-                except MotionCommandError as exc:
-                    with self._lock:
-                        self._errors.append(str(exc))
-                        self._phase = "error"
+    def _selected_delegate(self):
+        # Never switch to direct commands after starting under another
+        # worker's ownership. The replacement may be a different session.
+        if not self._owner_selected:
+            return self._motion_delegate()
+        if self._delegate is not None and self._motion_delegate() is not self._delegate:
+            raise RuntimeError("calibration motion session ended; restart calibration")
+        return self._delegate
 
-    def _connect_mount(self):
-        # In-process when this telescope is registered+connected here (skips
-        # the per-tick localhost HTTP round-trip in the jog/move loops); HTTP
-        # fallback otherwise. Behaviour-identical, and the factory does the
-        # same _alpaca_port-or-Config.port defaulting AlpacaClient did here.
-        # See device.mount_client.
-        cli = get_mount_client(
-            self.telescope_id,
-            host=self._alpaca_host,
-            port=self._alpaca_port,
-        )
-        if self.dry_run:
-            return cli
+    def _fail_motion(self, message):
+        with self._lock:
+            self._errors.append(message)
+            self._phase = "error"
+        self._stop_evt.set()
+
+    def _direct_move(
+        self, cli, target_az, target_el, *, tolerance_deg, check_seed=False
+    ):
+        from device.velocity_controller import MotionCancelled
+
         try:
-            from device.velocity_controller import (
-                MotionCancelled,
-                ensure_scenery_mode,
-                set_tracking,
+            el, az = move_calibration_target(
+                cli,
+                self.telescope_id,
+                self._prior_frame or MountFrame.from_identity_enu(self.site),
+                target_az,
+                target_el,
+                tolerance_deg=tolerance_deg,
+                check_seed=check_seed,
+                stop_signal=self._stop_evt,
             )
-
-            ensure_scenery_mode(cli, stop_signal=self._stop_evt)
-            if not self._stop_evt.is_set():
-                set_tracking(cli, False)
         except MotionCancelled:
-            return cli
+            self._stop_evt.set()
         except Exception as exc:
+            self._fail_motion(f"calibration move failed: {exc}")
+        else:
             with self._lock:
-                self._errors.append(f"scenery/tracking setup: {exc}")
-        return cli
+                self._encoder_el = el
+                self._encoder_az = az
 
     def _process_loop(self, cli) -> None:
         """Dispatch commands until the queue is empty, then idle-poll
@@ -1354,13 +1501,12 @@ class CalibrationSession:
         # to 0.005°) actually meaningful at the mount. We pass the
         # coalesced delta so the streaming target shifts by the same
         # amount the legacy path would have moved to in absolute terms.
-        motion = self._motion_delegate()
+        motion = self._selected_delegate()
         if motion is not None:
             try:
                 motion.nudge_target(coalesced_d_az, coalesced_d_el)
             except Exception as exc:
-                with self._lock:
-                    self._errors.append(f"motion nudge_target failed: {exc}")
+                self._fail_motion(f"motion nudge_target failed: {exc}")
                 return
             # Update self._encoder_* from the latest tick the motion
             # session has seen so the UI's KPI strip stays in sync.
@@ -1374,31 +1520,7 @@ class CalibrationSession:
                 pass
             return
 
-        try:
-            from device.velocity_controller import MotionCancelled, move_to_ff
-
-            loc = EarthLocation.from_geodetic(0, 0, 0)
-            cur_el = self._encoder_el if self._encoder_el is not None else target_el
-            cur_az = self._encoder_az if self._encoder_az is not None else target_az
-            new_el, new_az, _ = move_to_ff(
-                cli,
-                target_az_deg=target_az,
-                target_el_deg=target_el,
-                cur_az_deg=cur_az,
-                cur_el_deg=cur_el,
-                loc=loc,
-                tag="[calibrate_web]",
-                arrive_tolerance_deg=ARRIVE_TOL_NUDGE_DEG,
-                stop_signal=self._stop_evt,
-            )
-            with self._lock:
-                self._encoder_az = new_az
-                self._encoder_el = new_el
-        except MotionCancelled:
-            return
-        except Exception as exc:
-            with self._lock:
-                self._errors.append(f"nudge move_to_ff failed: {exc}")
+        self._direct_move(cli, target_az, target_el, tolerance_deg=ARRIVE_TOL_NUDGE_DEG)
 
     def _on_sight(self, cli) -> None:
         """Record the current encoder as a Sighting and refit.
@@ -1412,7 +1534,7 @@ class CalibrationSession:
           sighting and surface ``last_platesolve_error`` so the UI can
           let the user retry.
         """
-        motion = self._motion_delegate()
+        motion = self._selected_delegate()
         if motion is not None and not motion.is_settled(threshold_deg=0.05, ticks=4):
             with self._lock:
                 self._errors.append("cannot sight: wait for the mount to settle")
@@ -1647,8 +1769,8 @@ class CalibrationSession:
 
         Dispatches by kind:
 
-        - FAA: predict via the prior mount frame from the landmark's
-          ECEF (legacy behaviour).
+        - FAA: correct the topocentric landmark direction for refraction,
+          then rotate through the prior frame.
         - CELESTIAL: resolve fresh topocentric (az, el) from ephem at
           slew time, then rotate through the prior mount frame.
         - PLATESOLVE: use the spec's seed (az, el) when present;
@@ -1675,6 +1797,10 @@ class CalibrationSession:
                     self._target_el = float(cur_el)
                     self._encoder_az = cur_az_wrapped
                     self._encoder_el = float(cur_el)
+            elif not self.dry_run:
+                self._fail_motion(
+                    "free-aim calibration requires a fresh encoder reading"
+                )
             return
         # Resolve seed (mount-frame) + truth (sky-frame). For FAA /
         # CELESTIAL we resolve the truth from the spec; for seeded
@@ -1704,10 +1830,12 @@ class CalibrationSession:
         # for the target so the check is in sky frame regardless of the
         # prior calibration's accuracy. Plate-solve seeded slews use the
         # mount-frame seed (operator-chosen) — sun-check that too.
-        from device.sun_safety import is_sun_safe as _is_sun_safe, monitor_options
+        from device.sun_safety import is_sun_safe as _is_sun_safe, command_sun_options
 
         sun_safe, sun_reason = _is_sun_safe(
-            float(true_az) % 360.0, float(true_el), **monitor_options(self.telescope_id)
+            float(true_az) % 360.0,
+            float(true_el),
+            **command_sun_options(self.telescope_id, prior_frame),
         )
         if sun_safe and ts.kind == TargetKind.PLATESOLVE:
             # The seed is sent to the mount as an encoder target, so with a
@@ -1724,7 +1852,7 @@ class CalibrationSession:
             sun_safe, sun_reason = _is_sun_safe(
                 float(seed_sky_az) % 360.0,
                 float(seed_sky_el),
-                **monitor_options(self.telescope_id),
+                **command_sun_options(self.telescope_id, prior_frame),
             )
         if not sun_safe:
             with self._lock:
@@ -1743,28 +1871,34 @@ class CalibrationSession:
                 self._encoder_el = pred_el
             return
 
-        # The endpoint can be safe while the straight-line (az, el) move to
-        # it sweeps through the sun cone. Check the whole path from the
-        # current encoder pointing before commanding any motion.
-        if not self._preslew_path_sun_safe(
-            cli, ts, prior_frame, pred_az_wrapped, pred_el
-        ):
+        motion = self._selected_delegate()
+        if motion is None:
+            self._direct_move(
+                cli,
+                pred_az_wrapped,
+                pred_el,
+                tolerance_deg=ARRIVE_TOL_SLEW_DEG,
+                check_seed=ts.kind == TargetKind.PLATESOLVE,
+            )
             return
-
-        # If a calibrate-motion session is running, hand the slew to it
-        # so the same continuous-control primitive drives both pre-slew
-        # and the operator's subsequent nudges. Wait briefly for the
-        # mount to settle before transitioning to ``nudging``; the
-        # motion loop never "arrives" so we cap the wait at ~30 s and
-        # carry on regardless. The user can refine via nudges from
-        # whatever the mount actually reached.
-        motion = self._motion_delegate()
-        provider_target = (
-            self._delegate_provider_target(motion, pred_az_wrapped, pred_el)
-            if motion is not None
-            else None
+        try:
+            cur_el, cur_az = self._read_encoder_nonfatal(cli)
+            _check_calibration_path(
+                self.telescope_id,
+                prior_frame,
+                cur_el,
+                cur_az,
+                pred_az_wrapped,
+                pred_el,
+                check_seed=ts.kind == TargetKind.PLATESOLVE,
+            )
+        except Exception as exc:
+            self._fail_motion(f"pre-slew to {ts.label} failed: {exc}")
+            return
+        provider_target = self._delegate_provider_target(
+            motion, pred_az_wrapped, pred_el
         )
-        if motion is not None and provider_target is None:
+        if provider_target is None:
             # The motion session has no tick yet, so its anchor offset is
             # unknown and an absolute target cannot be expressed in its
             # frame. Do NOT fall back to move_to_ff here: the delegate is
@@ -1790,129 +1924,29 @@ class CalibrationSession:
             return
         if self._stop_evt.is_set():
             return
-        if motion is not None:
-            prov_az, prov_el, land_az_cum = provider_target
-            try:
-                motion.set_target(prov_az, prov_el)
-            except Exception as exc:
-                with self._lock:
-                    self._errors.append(f"motion set_target failed: {exc}")
-                return
-            deadline = time.monotonic() + 30.0
+        prov_az, prov_el, land_az_cum = provider_target
+        try:
+            motion.set_target(prov_az, prov_el)
+            deadline = time.monotonic() + self.DELEGATE_SETTLE_WAIT_S
             while time.monotonic() < deadline and not self._stop_evt.is_set():
-                try:
-                    # is_settled alone can still be true from the ticks
-                    # before the new target, so also require the mount to
-                    # be near where this target lands it.
-                    if motion.is_settled(
-                        threshold_deg=0.05, ticks=4
-                    ) and self._delegate_near(motion, land_az_cum, pred_el):
-                        break
-                except Exception:
-                    break
-                self._stop_evt.wait(0.25)
-            if self._stop_evt.is_set():
-                # A raw stop alone would be undone on the next servo tick.
-                motion.stop()
-                return
-            try:
-                st = motion.status()
-                if st.cur_cum_az_deg is not None and st.cur_el_deg is not None:
+                self._selected_delegate()
+                if motion.is_settled(
+                    threshold_deg=0.05, ticks=4
+                ) and self._delegate_near(motion, land_az_cum, pred_el):
+                    st = motion.status()
                     with self._lock:
                         self._encoder_az = float(st.cur_cum_az_deg)
                         self._encoder_el = float(st.cur_el_deg)
-            except Exception:
-                pass
-            return
-
-        try:
-            from device.velocity_controller import MotionCancelled, move_to_ff
-
-            loc = EarthLocation.from_geodetic(0, 0, 0)
-            cur_el, cur_az = self._read_encoder_nonfatal(cli)
-            if cur_el is None or cur_az is None:
-                cur_el, cur_az = pred_el, pred_az_wrapped
-            new_el, new_az, _ = move_to_ff(
-                cli,
-                target_az_deg=pred_az_wrapped,
-                target_el_deg=pred_el,
-                cur_az_deg=cur_az,
-                cur_el_deg=cur_el,
-                loc=loc,
-                tag="[calibrate_web]",
-                arrive_tolerance_deg=ARRIVE_TOL_SLEW_DEG,
-                stop_signal=self._stop_evt,
-            )
-            with self._lock:
-                self._encoder_az = new_az
-                self._encoder_el = new_el
-        except MotionCancelled:
-            return
+                    return
+                self._stop_evt.wait(0.25)
+            if not self._stop_evt.is_set():
+                self._fail_motion(f"pre-slew to {ts.label} did not settle")
         except Exception as exc:
-            with self._lock:
-                self._errors.append(f"slew to {ts.label} failed: {exc}")
+            self._fail_motion(f"pre-slew to {ts.label} failed: {exc}")
+        # A raw stop would be undone on the next delegated servo tick.
+        motion.stop()
 
-    # ---------- helpers ----------
-
-    def _preslew_path_sun_safe(
-        self, cli, ts, prior_frame, pred_az_wrapped: float, pred_el: float
-    ) -> bool:
-        """Sun-check the straight-line pre-slew path from the current
-        encoder pointing to ``(pred_az_wrapped, pred_el)``.
-
-        Reuses ``LiveTrackSession._preslew_path_sun_safe`` (short-way az,
-        which is what both the delegate and the limit-less ``move_to_ff``
-        here take). Mount-frame path points are converted to sky through
-        ``prior_frame``. A seeded plate-solve target is also checked with no
-        frame (the seed read as sky numbers), matching its endpoint check.
-        On refusal records the reason, sets phase ``error`` and the stop
-        event, and returns False.
-
-        If the encoder cannot be read the pre-slew is refused, as the live
-        tracker's ``_auto_slew`` does (``_fail_preslew``): the path cannot
-        be verified without a start point.
-        """
-        cur_el, cur_az = self._read_encoder_nonfatal(cli)
-        if cur_el is None or cur_az is None:
-            ok = False
-            reason = (
-                "sun_avoidance: pre-slew path could not be verified "
-                "(encoder read failed); refusing"
-            )
-        else:
-            # Imported here: live_tracker imports this module lazily, and
-            # pulls in heavy deps the calibration unit tests do not need.
-            from device.live_tracker import LiveTrackSession
-
-            cur_az_wrapped = ((float(cur_az) + 180.0) % 360.0) - 180.0
-            # A seeded plate-solve target is checked both ways, like its
-            # endpoint: as raw sky numbers (no frame) and as the encoder
-            # path it really is (through the prior). Either one unsafe
-            # refuses.
-            frames = (
-                [None, prior_frame]
-                if ts.kind == TargetKind.PLATESOLVE
-                else [prior_frame]
-            )
-            ok, reason = True, ""
-            for mount_frame in frames:
-                ok, reason = LiveTrackSession._preslew_path_sun_safe(
-                    mount_frame,
-                    cur_az_wrapped,
-                    float(cur_el),
-                    float(pred_az_wrapped),
-                    float(pred_el),
-                    telescope_id=self.telescope_id,
-                )
-                if not ok:
-                    break
-        if ok:
-            return True
-        with self._lock:
-            self._errors.append(f"{reason} (pre-slew to {ts.label})")
-            self._phase = "error"
-        self._stop_evt.set()
-        return False
+    DELEGATE_SETTLE_WAIT_S = 30.0
 
     # How long the pre-slew waits for the calibrate-motion session's first
     # tick (which carries the anchor offset) before giving up.
