@@ -66,3 +66,10 @@ device/*.tmp
 # superpowers planning/spec docs are kept local, not checked in
 docs/superpowers/plans/
 docs/superpowers/specs/
+
+# Scope-specific calibration, travel limits and cable state.
+device/mount_calibration.*.json*
+device/plant_limits.*.json*
+device/plant_limits_state.*.json*
+device/mount_calibration.json.owner
+device/plant_limits_state.json.owner

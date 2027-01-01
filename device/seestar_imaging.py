@@ -159,7 +159,7 @@ class SeestarImaging:
         self.eventbus.connect(self.event_handler)
         self.BOUNDARY = b"\r\n--frame\r\n"
 
-        # Only stacked-image replies, bound to the stack count on arrival, are
+        # Only stacked-image replies, bound to the stack count at request time, are
         # served: a preview frame or a previous stack's image must never pass
         # as the current stack.
         self._snapshot_lock = threading.Lock()
@@ -167,6 +167,7 @@ class SeestarImaging:
         self._snapshot_epoch = uuid.uuid4().hex[:8]
         self._stack_image: Optional[_HeldStack] = None
         self._stack_seq = 0
+        self._last_stack_reply = 0
         self._stack_gen = 0
         self._snapshot: Optional[Snapshot] = None
         self._snapshot_interest_until = 0.0
@@ -184,7 +185,7 @@ class SeestarImaging:
             host=host,
             port=port,
         )
-        self.comm.on_stack_image = self._on_stack_image
+        self.comm.on_image_disconnect = self._on_image_disconnect
         self.comm.start()
 
         # Star imaging metrics
@@ -216,7 +217,7 @@ class SeestarImaging:
         # historical uncapped / quality-95 behavior); mutable at runtime via
         # the /api/<id>/stream_quality endpoint. The serve loop re-reads these
         # each iteration, so a change takes effect on the next frame.
-        sq = self.default_stream_quality()
+        sq = self.default_stream_quality(device_num)
         self.max_stream_fps = sq["max_stream_fps"]
         self.jpeg_quality = sq["jpeg_quality"]
 
@@ -244,7 +245,10 @@ class SeestarImaging:
                             previous_dropped is not None
                             and dropped_frame < previous_dropped
                         )
-                        if new_stack or not self._snapshot_wanted():
+                        if new_stack or (
+                            self._stack_image is not None
+                            and not self._snapshot_wanted()
+                        ):
                             # Never serve the previous stack's image as the new
                             # one, or hold one nobody reads.
                             self._reset_snapshot_locked()
@@ -277,7 +281,14 @@ class SeestarImaging:
 
     def request_stacked_image(self):
         with self.lock:
-            self.comm.send_message('{"id": 23, "method": "get_stacked_img"}' + "\r\n")
+            with self._snapshot_lock:
+                gen = self._stack_gen
+                frame = self.last_stacking_frame
+                self._stack_seq += 1
+                seq = self._stack_seq
+            self.comm.request_stack(
+                lambda image: self._on_stack_image(image, gen, frame, seq)
+            )
 
     def _snapshot_wanted(self) -> bool:
         return monotonic() < self._snapshot_interest_until
@@ -287,6 +298,13 @@ class SeestarImaging:
         self._stack_image = None
         self._snapshot = None
         self._stack_gen += 1
+
+    def _on_image_disconnect(self) -> None:
+        # A reply may already be decoding when the imaging connection drops.
+        # Forget the last fetch time so that a reader can retry on reconnect.
+        with self._snapshot_lock:
+            self._reset_snapshot_locked()
+            self._last_snapshot_fetch = None
 
     def _view_stacking_locked(self, device_connected: bool) -> Optional[bool]:
         """None while unknown.
@@ -332,22 +350,29 @@ class SeestarImaging:
         self._view_stack_seen = (target, lapse)
         return True
 
-    def _on_stack_image(self, image: np.ndarray) -> None:
+    def _on_stack_image(
+        self, image: np.ndarray, gen: int, stack_frame: Optional[int], seq: int
+    ) -> bool:
+        """Reject old generations and out-of-order replies before publication."""
         with self._snapshot_lock:
+            if gen != self._stack_gen or seq <= self._last_stack_reply:
+                return False
             if not self._snapshot_wanted():
-                self._reset_snapshot_locked()
-                return
-            stack_frame = self.last_stacking_frame
-            gen = self._stack_gen
+                self._stack_image = None
+                self._snapshot = None
+                self._last_stack_reply = seq
+                return True  # live view only
+
         # Outside the lock, so the resize doesn't stall readers.
         image = _fit_within(image, SNAPSHOT_MAX_PX)
         with self._snapshot_lock:
-            if gen != self._stack_gen:
-                return  # reset while downscaling: it belongs to the old stack
-            self._stack_seq += 1
+            if gen != self._stack_gen or seq <= self._last_stack_reply:
+                return False
+            self._last_stack_reply = seq
             self._stack_image = _HeldStack(
-                image=image, stack_frame=stack_frame, seq=self._stack_seq, gen=gen
+                image=image, stack_frame=stack_frame, seq=seq, gen=gen
             )
+            return True
 
     def get_snapshot(self) -> Optional[Snapshot]:
         """Socket writes and the encode run outside _snapshot_lock because the
@@ -365,8 +390,14 @@ class SeestarImaging:
                 self._view_asked.clear()
                 self._view_stack_seen = None
             if not device_connected:
-                # Its last view is stale once it reconnects.
+                # The control connection may miss a target change. Require
+                # both a new view and a new stack count after reconnect.
+                self._reset_snapshot_locked()
+                self._last_snapshot_fetch = None
+                self.last_stacking_frame = None
+                self.last_dropped_frame = None
                 self._view_asked.clear()
+                self._view_stack_seen = None
             self._snapshot_interest_until = now + SNAPSHOT_INTEREST_SEC
             stacking = self._view_stacking_locked(device_connected)
             if stacking is False:
@@ -671,25 +702,31 @@ class SeestarImaging:
         )
 
     @classmethod
-    def default_stream_quality(cls):
+    def default_stream_quality(cls, telescope_id=None):
         """Stream-quality defaults from the ``[stream_quality]`` config section.
 
         Tolerant of a missing section or garbage values (falls back to the
         class defaults) so a bad config never blocks imager start-up.
         """
+        from device.scope_state import scope_key
+
+        def setting(name, default):
+            value = Config.get_toml("stream_quality", name, default)
+            if telescope_id is not None:
+                value = Config.get_toml(
+                    "stream_quality_" + scope_key(telescope_id), name, value
+                )
+            return value
+
         try:
             fps = cls._clamp_max_stream_fps(
-                Config.get_toml(
-                    "stream_quality", "max_stream_fps", cls.MAX_STREAM_FPS_DEFAULT
-                )
+                setting("max_stream_fps", cls.MAX_STREAM_FPS_DEFAULT)
             )
         except (TypeError, ValueError):
             fps = float(cls.MAX_STREAM_FPS_DEFAULT)
         try:
             quality = cls._clamp_jpeg_quality(
-                Config.get_toml(
-                    "stream_quality", "jpeg_quality", cls.JPEG_QUALITY_DEFAULT
-                )
+                setting("jpeg_quality", cls.JPEG_QUALITY_DEFAULT)
             )
         except (TypeError, ValueError):
             quality = int(cls.JPEG_QUALITY_DEFAULT)

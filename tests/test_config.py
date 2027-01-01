@@ -821,3 +821,22 @@ def test_stage_file_gives_each_writer_a_temporary_file_of_its_own(tmp_path):
         assert f.read() == "a = 1\n"
     with open(second, "rb") as f:
         assert f.read() == b"a = 2\n"
+
+
+def test_form_preserves_per_mount_site_and_identity_after_renumber(monkeypatch):
+    cfg = make_loaded_config()
+    monkeypatch.setattr(cfg, "load", lambda path, preloaded_dict=None: None)
+    prior = dict(
+        ip_address="beta.local",
+        device_num=2,
+        name="Beta",
+        state_id="beta-s50",
+        init_lat=35,
+        init_long=105,
+    )
+    cfg.seestars = [dict(name="Alpha", ip_address="alpha.local", device_num=1), prior]
+    cfg.load_from_form(
+        FakeRequest(_base_form_media(ss_name="Beta", ss_ip_address="beta.local"))
+    )
+    assert cfg.seestars == [dict(prior, device_num=1)]
+    assert dict(cfg._dict["seestars"][0]) == cfg.seestars[0]

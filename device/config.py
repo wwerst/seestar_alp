@@ -390,6 +390,11 @@ class _Config:
         # the settings half applied.
         horizon_margin = self.horizon_margin_from_form(req.media.get("horizon_margin"))
 
+        # Keep optional per-mount identity and site when the form renumbers
+        # devices. A replacement host must not inherit the previous datum.
+        by_host = {
+            dev["ip_address"]: dev for dev in self.seestars if "ip_address" in dev
+        }
         # Reset arrays
         self.seestars = []
         self._dict["seestars"] = tomlkit.aot()
@@ -415,22 +420,17 @@ class _Config:
                 ss_name = req.media["ss_name"]
                 ss_ip = req.media["ss_ip_address"]
 
-            # Add to local config with new sequential device number
-            self.seestars.append(
-                {
-                    "name": ss_name,
-                    "ip_address": ss_ip,
-                    "device_num": new_device_num,
-                }
-            )
-            # Add to toml config
-            self._dict["seestars"].append(
-                {
-                    "name": ss_name,
-                    "ip_address": ss_ip,
-                    "device_num": new_device_num,
-                }
-            )
+            device = {
+                "name": ss_name,
+                "ip_address": ss_ip,
+                "device_num": new_device_num,
+            }
+            prior = by_host.get(ss_ip, {})
+            for key in ("state_id", "init_lat", "init_long"):
+                if key in prior:
+                    device[key] = prior[key]
+            self.seestars.append(device)
+            self._dict["seestars"].append(device.copy())
 
             new_device_num += 1
 
