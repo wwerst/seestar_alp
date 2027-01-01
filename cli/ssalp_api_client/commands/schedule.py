@@ -5,6 +5,12 @@ import logging
 logger = logging.getLogger("ssalp_api_client.commands.schedule")
 
 
+def _panel_duration(total_sec: int, ra_num: int, dec_num: int) -> int:
+    """The CLI takes total time. The device needs at least one second per panel."""
+    panels = max(1, ra_num * dec_num)
+    return max(1, round(total_sec / panels))
+
+
 class ScheduleMixin:
     # ── scheduler lifecycle ───────────────────────────────────────────────
 
@@ -108,13 +114,7 @@ class ScheduleMixin:
             raise ValueError("session_time_sec must be positive")
         if gain < 0:
             raise ValueError("gain must be non-negative")
-        # session_time_sec is the total across all panels; the current schedule
-        # spec (and the front-end schedule page) use per-panel panel_time_sec.
-        # Convert here, mirroring front/app.py's add-to-schedule path, so items
-        # built through this client render in the web UI. The device still
-        # accepts session_time_sec as a legacy fallback, but the page does not.
-        panels = max(1, ra_num * dec_num)
-        panel_time_sec = round(session_time_sec / panels)
+        panel_time_sec = _panel_duration(session_time_sec, ra_num, dec_num)
         logger.info("schedule_mosaic target=%s ra=%s dec=%s", target_name, ra, dec)
         return await self.add_schedule_item(
             "start_mosaic",
@@ -200,7 +200,7 @@ class ScheduleMixin:
             {"exp_ms": {"stack_l": stack_l_ms, "continuous": continuous_ms}},
         )
 
-    # ── direct mosaic / spectra (outside scheduler) ──────────────────────
+    # ── single-item mosaic / spectra schedules ──────────────────────
 
     async def start_mosaic(
         self,
@@ -216,18 +216,12 @@ class ScheduleMixin:
         is_use_autofocus: bool = False,
         is_j2000: bool = False,
     ) -> dict:
-        """Start a mosaic capture immediately (outside the scheduler)."""
+        """Replace the idle schedule with one mosaic and start it immediately."""
         if session_time_sec <= 0:
             raise ValueError("session_time_sec must be positive")
         if gain < 0:
             raise ValueError("gain must be non-negative")
-        # Same conversion as schedule_mosaic: session_time_sec is the total, but
-        # the device treats a bare session_time_sec as per-panel time (legacy
-        # fallback), so a multi-panel mosaic would run panels-times too long.
-        panels = max(1, ra_num * dec_num)
-        # At least 1 s: round() would send 0 for a total under half a second
-        # per panel, and the device would then run each panel for no time.
-        panel_time_sec = max(1, round(session_time_sec / panels))
+        panel_time_sec = _panel_duration(session_time_sec, ra_num, dec_num)
         logger.info("start_mosaic target=%s ra=%s dec=%s", target_name, ra, dec)
         return await self.action(
             "start_mosaic",
@@ -256,7 +250,7 @@ class ScheduleMixin:
         grating_lines: int = 300,
         is_j2000: bool = False,
     ) -> dict:
-        """Start a spectrography session immediately (outside the scheduler)."""
+        """Replace the idle schedule with one spectra item and start it immediately."""
         if session_time_sec <= 0:
             raise ValueError("session_time_sec must be positive")
         logger.info("start_spectra target=%s", target_name)

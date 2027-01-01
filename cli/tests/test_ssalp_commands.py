@@ -666,6 +666,17 @@ class TestScheduleMixinCoverage:
         assert params["ra_num"] == ra_num
         assert params["dec_num"] == dec_num
 
+    @pytest.mark.parametrize("method", ["schedule_mosaic", "start_mosaic"])
+    async def test_short_mosaic_never_sends_zero_seconds(
+        self, client, httpx_mock, method
+    ):
+        _stub(httpx_mock)
+        await getattr(client, method)("M42", 1.0, 2.0, 1, ra_num=2, dec_num=2)
+        form = urllib.parse.parse_qs(_body(httpx_mock))
+        payload = json.loads(form["Parameters"][0])
+        params = payload["params"] if method == "schedule_mosaic" else payload
+        assert params["panel_time_sec"] == 1
+
     async def test_start_spectra(self, client, httpx_mock):
         await _check_action(
             httpx_mock, client.start_spectra("Algol", 1.0, 2.0, 600), "start_spectra"

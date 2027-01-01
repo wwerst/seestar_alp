@@ -915,7 +915,7 @@ def schedule_import(ctx: click.Context, path: str, retain_state: bool) -> None:
 
 @cli.group()
 def mosaic() -> None:
-    """Direct mosaic and spectra capture (outside the scheduler)."""
+    """Replace the idle schedule and start a mosaic or spectra capture."""
 
 
 @mosaic.command("start")

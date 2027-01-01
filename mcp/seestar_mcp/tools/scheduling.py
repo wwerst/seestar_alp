@@ -81,7 +81,7 @@ async def start_mosaic_tool(
     telescope_id: int = 1,
     confirm: bool = False,
 ) -> Any:
-    """Start a mosaic capture immediately (outside the scheduler).
+    """Replace the idle schedule with one mosaic and start it immediately.
 
     Begins an unattended capture that moves the mount, so it requires
     confirm=true after the user confirms (like start_scheduler)."""

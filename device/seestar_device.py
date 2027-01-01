@@ -3545,25 +3545,27 @@ class Seestar:
                     mosaic_params["is_j2000"] = False
                 mosaic_params["ra"] = round(mosaic_params["ra"], 4)
                 mosaic_params["dec"] = round(mosaic_params["dec"], 4)
-        if item["action"] in ("start_mosaic", "start_framed_mosaic"):
-            # Legacy payloads send session_time_sec only. The schedule page
-            # renders panel_time_sec, so fill it in with the same per-panel
-            # meaning as start_mosaic_item's fallback (which stays, for
-            # imported schedule files that bypass this method).
-            mosaic_params = item.get("params")
-            if (
-                isinstance(mosaic_params, dict)
-                and "panel_time_sec" not in mosaic_params
-                and "session_time_sec" in mosaic_params
-            ):
-                self.logger.warning(
-                    "%s item has session_time_sec but no panel_time_sec; "
-                    "using it as panel_time_sec. Send panel_time_sec instead.",
-                    item["action"],
-                )
-                mosaic_params["panel_time_sec"] = mosaic_params["session_time_sec"]
+        self._normalize_mosaic_time(item)
         item["schedule_item_id"] = str(uuid.uuid4())
         return item
+
+    def _normalize_mosaic_time(self, item):
+        # Legacy device schedules store per-panel seconds under session_time_sec.
+        # Only the CLI and CSV input use a total time that needs dividing.
+        if item.get("action") not in ("start_mosaic", "start_framed_mosaic"):
+            return
+        params = item.get("params")
+        if (
+            isinstance(params, dict)
+            and "panel_time_sec" not in params
+            and "session_time_sec" in params
+        ):
+            self.logger.warning(
+                "%s item has session_time_sec but no panel_time_sec; "
+                "using it as panel_time_sec. Send panel_time_sec instead.",
+                item["action"],
+            )
+            params["panel_time_sec"] = params["session_time_sec"]
 
     def add_schedule_item(self, params) -> Schedule:
         new_item = self.construct_schedule_item(params)
@@ -3672,25 +3674,39 @@ class Seestar:
         filepath = params["filepath"]
         is_retain_state = params["is_retain_state"]
         with open(filepath, "r") as f:
-            self.schedule = json.load(f)
-        self.schedule["list"] = collections.deque(self.schedule["list"])
+            schedule = json.load(f)
+        schedule["list"] = collections.deque(schedule["list"])
 
         # ensure all required fields are present and set to default values
-        self.schedule["version"] = "1.0"
-        self.schedule["Event"] = "Scheduler"
-        self.schedule["state"] = "stopped"
-        self.schedule["is_stacking_paused"] = False
-        self.schedule["is_stacking"] = False
-        self.schedule["is_skip_requested"] = False
-        self.schedule["current_item_id"] = ""
-        self.schedule["item_number"] = 9999
+        schedule["version"] = "1.0"
+        schedule["Event"] = "Scheduler"
+        schedule["state"] = "stopped"
+        schedule["is_stacking_paused"] = False
+        schedule["is_stacking"] = False
+        schedule["is_skip_requested"] = False
+        schedule["current_item_id"] = ""
+        schedule["item_number"] = 9999
 
         if not is_retain_state:
-            self.schedule["schedule_id"] = str(uuid.uuid4())
-            for item in self.schedule["list"]:
+            schedule["schedule_id"] = str(uuid.uuid4())
+        for item in schedule["list"]:
+            self._normalize_mosaic_time(item)
+            if not is_retain_state:
                 item["schedule_item_id"] = str(uuid.uuid4())
-            self.schedule["state"] = "stopped"
-        return self.schedule
+        # Loading a file can take time. Do not overwrite a run that started
+        # during the read or whose worker has yet to publish its state.
+        with self._admission_lock:
+            if (
+                self.schedule["state"] not in ("stopped", "complete")
+                or self._scheduler_thread_alive()
+            ):
+                return self.json_result(
+                    "import_schedule",
+                    -1,
+                    "An existing scheduler is active. Returned with no action.",
+                )
+            self.schedule = schedule
+            return self.schedule
 
     # shortcut to start a new scheduler with only a mosaic request
     def start_mosaic(self, params):

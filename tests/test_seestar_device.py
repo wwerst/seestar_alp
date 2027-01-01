@@ -4228,6 +4228,56 @@ def test_construct_schedule_item_keeps_existing_panel_time(seestar, action):
     assert item["params"]["panel_time_sec"] == 60
 
 
+@pytest.mark.parametrize("retain", [True, False])
+def test_import_normalizes_legacy_mosaic_time_and_preserves_ids(
+    seestar, tmp_path, retain
+):
+    path = tmp_path / "legacy.json"
+    items = [
+        {
+            "schedule_item_id": "a",
+            "action": "start_mosaic",
+            "params": {"session_time_sec": 60, "ra_num": 2, "dec_num": 2},
+        },
+        {
+            "schedule_item_id": "b",
+            "action": "start_framed_mosaic",
+            "params": {"session_time_sec": 30},
+        },
+        {
+            "schedule_item_id": "c",
+            "action": "start_mosaic",
+            "params": {"session_time_sec": 100, "panel_time_sec": 25},
+        },
+    ]
+    path.write_text(json.dumps({"schedule_id": "original", "list": items}))
+    schedule = seestar.import_schedule(
+        {"filepath": str(path), "is_retain_state": retain}
+    )
+    assert [item["params"]["panel_time_sec"] for item in schedule["list"]] == [
+        60,
+        30,
+        25,
+    ]
+    assert (schedule["schedule_id"] == "original") is retain
+    for old, new in zip(items, schedule["list"], strict=True):
+        assert (old["schedule_item_id"] == new["schedule_item_id"]) is retain
+
+
+def test_import_keeps_run_before_worker_publishes_state(seestar, tmp_path, monkeypatch):
+    path = tmp_path / "schedule.json"
+    path.write_text(json.dumps({"list": []}))
+    original = seestar.schedule
+    monkeypatch.setattr(seestar, "_scheduler_thread_alive", lambda: True)
+    assert (
+        seestar.import_schedule({"filepath": str(path), "is_retain_state": False})[
+            "code"
+        ]
+        == -1
+    )
+    assert seestar.schedule is original
+
+
 def _run_concurrently(fn, args_list, timeout=5):
     results = [None] * len(args_list)
 
