@@ -972,7 +972,9 @@ def test_nudge_loop_refuses_unsafe_nudge_without_moving(monkeypatch):
     )
     monkeypatch.setattr(cr, "_read_encoder", lambda cli: (20.0, 10.0))
     moves = []
-    monkeypatch.setattr(cr, "move_to_ff", lambda *a, **kw: moves.append(kw))
+    monkeypatch.setattr(
+        cr, "move_calibration_target", lambda *a, **kw: moves.append(kw)
+    )
     answers = iter(["h +5", "ok"])
     monkeypatch.setattr("builtins.input", lambda _p: next(answers))
 
@@ -1009,3 +1011,24 @@ def test_yaw_only_commit_refuses_the_same_landmark_twice():
     pair = _synth_sighting(HYPERION_06_000301, site, 15, 0, 0)
     with pytest.raises(ValueError, match="distinct"):
         solve_rotation([pair, pair], site)
+
+
+def test_no_move_sighting_uses_actual_encoder(monkeypatch):
+    from scripts.trajectory import calibrate_rotation as cr
+
+    monkeypatch.setattr(cr, "_read_encoder", lambda cli: (10.0, -27.0))
+    monkeypatch.setattr("builtins.input", lambda _: "ok")
+    assert cr._nudge_loop(object(), 42, 45, dry_run=False, no_move=True) == (
+        -27.0,
+        10.0,
+    )
+
+
+def test_cli_sighting_roundtrip(tmp_path):
+    from scripts.trajectory import calibrate_rotation as cr
+
+    site = build_site(**DOCKWEILER)
+    records = [_synth_sighting(HYPERION_06_000301, site, 10, 0, 0)]
+    path = tmp_path / "session.json"
+    path.write_text(cr._sightings_to_json(records))
+    assert cr._sightings_from_json(path) == records
