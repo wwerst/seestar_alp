@@ -18,6 +18,9 @@
 	</p>
 </div>
 
+{% if config.restart_required %}
+<div class="alert alert-warning" role="alert">Device changes are saved. Stop all sessions and restart SSC to connect the new device list. Running services still use the previous list.</div>
+{% endif %}
 <form method="post" action="{{ root_path }}/config" class="bordered-form">
 	{{ config.render_config_html() }}
 	<div class="card-body border">

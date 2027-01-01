@@ -2404,35 +2404,28 @@ class Seestar:
                 f"begin start_up sequence with seestar_alp version {Version.app_version()}"
             )
 
-            loc_param = {}
-            # special case of (0,0) will use the ip address to estimate the location
-            has_latlon = "lat" in params and "lon" in params
-            if not has_latlon or (params["lat"] == 0 and params["lon"] == 0):
-                if (has_latlon and params["lat"] == 0 and params["lon"] == 0) or (
-                    Config.init_lat == 0 and Config.init_long == 0
-                ):
-                    coordinates = Util.get_current_gps_coordinates()
-                    if coordinates is not None:
-                        latitude, longitude = coordinates
-                        self.logger.info("Your current GPS coordinates are:")
-                        self.logger.info(f"Latitude: {latitude}")
-                        self.logger.info(f"Longitude: {longitude}")
-                        Config.init_lat = latitude
-                        Config.init_long = longitude
-            else:
-                Config.init_lat = params["lat"]
-                Config.init_long = params["lon"]
+            from device.scope_state import scope_config
 
-            # reset the site location frame for refining polar alignments
+            cfg = scope_config(self.device_num)
+            lat = cfg.get("init_lat", Config.init_lat)
+            lon = cfg.get("init_long", Config.init_long)
+            if "lat" in params and "lon" in params:
+                lat, lon = params["lat"], params["lon"]
+            if lat == 0 and lon == 0:
+                coordinates = Util.get_current_gps_coordinates()
+                if coordinates is not None:
+                    lat, lon = coordinates
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                raise ValueError("Invalid startup coordinates")
+            # This instance owns its startup site. Other devices can be at
+            # different locations even when sharing the same Alpaca server.
+            self.site_latitude, self.site_longitude = lat, lon
             self.site_altaz_frame = EarthLocation(
-                lat=Config.init_lat * u.deg,
-                lon=Config.init_long * u.deg,
-                height=10 * u.m,
+                lat=lat * u.deg,
+                lon=lon * u.deg,
+                height=float(cfg.get("init_alt", 10)) * u.m,
             )
-
-            loc_param["lat"] = Config.init_lat
-            loc_param["lon"] = Config.init_long
-            loc_param["force"] = True
+            loc_param = {"lat": lat, "lon": lon, "force": True}
             loc_data: MessageParams = {
                 "method": "set_user_location",
                 "params": loc_param,
@@ -2448,7 +2441,7 @@ class Seestar:
             response = self.send_message_param_sync({"method": "pi_is_verified"})
             self.logger.info(f"pi_is_verified response: {response}")
 
-            msg = f"Setting location to {Config.init_lat}, {Config.init_long}"
+            msg = f"Setting location to {lat}, {lon}"
             self.logger.info(msg)
             self.event_state["scheduler"]["cur_scheduler_item"]["action"] = msg
 

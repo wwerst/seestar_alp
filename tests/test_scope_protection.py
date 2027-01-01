@@ -19,8 +19,8 @@ from device.target_frame import MountFrame
 @pytest.fixture
 def scopes(monkeypatch):
     devices = [
-        dict(device_num=1, ip_address="alpha.local"),
-        dict(device_num=2, ip_address="beta.local"),
+        dict(device_num=1, use_shared_limits=True, ip_address="alpha.local"),
+        dict(device_num=2, use_shared_limits=True, ip_address="beta.local"),
     ]
     monkeypatch.setattr(Config, "seestars", devices)
     monkeypatch.setattr(Config, "sun_avoidance_enabled", True)
@@ -304,3 +304,36 @@ def test_unsaved_tracker_does_not_grant_azimuth_authority(scopes):
     tracker = CumulativeAzTracker.for_telescope(1)
     tracker.save()
     assert live_tracker_service._travel(1, 0)["cumulative_az_deg"] is None
+
+
+def test_scoped_limits_require_explicit_owner(scopes, tmp_path):
+    from device.scope_state import limits_path, scope_key
+
+    for scope in scopes:
+        scope.pop("use_shared_limits")
+    shared = tmp_path / "plant_limits.json"
+    shared.write_text("{}")
+    with pytest.raises(ValueError, match="Missing travel limits"):
+        limits_path(shared, 1)
+    scopes[0]["use_shared_limits"] = True
+    assert limits_path(shared, 1) == shared
+    own = shared.with_stem(f"plant_limits.{scope_key(1)}")
+    own.write_text("{}")
+    assert limits_path(shared, 1) == own
+    with pytest.raises(ValueError, match="Missing travel limits"):
+        limits_path(shared, 2)
+
+
+def test_observer_uses_runtime_site_without_cross_mount_leak(scopes, monkeypatch):
+    from device.scope_state import observer_site
+    from device import telescope
+    from astropy.coordinates import EarthLocation
+
+    frame = EarthLocation.from_geodetic(-117, 47, 234)
+    monkeypatch.setattr(
+        telescope, "seestar_dev", {1: SimpleNamespace(site_altaz_frame=frame)}
+    )
+    scopes[1].update(init_lat=46, init_long=-116, init_alt=456)
+    assert observer_site(1).alt_m == pytest.approx(234)
+    assert observer_site(2).lat_deg == 46
+    assert observer_site(2).alt_m == 456

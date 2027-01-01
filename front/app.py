@@ -5405,7 +5405,12 @@ class LiveTrackerTargetsResource:
     def on_get(req, resp, telescope_id=1):
         from device.live_tracker import get_catalog
 
-        catalog = get_catalog()
+        try:
+            catalog = get_catalog(telescope_id)
+        except (ValueError, OSError) as exc:
+            resp.status = falcon.HTTP_400
+            resp.media = {"error": str(exc)}
+            return
         cached = [
             {
                 "id": t.id,
@@ -5695,8 +5700,8 @@ class LiveTrackerTrackResource:
             resp.text = json.dumps({"error": "missing 'id'"})
             return
 
-        catalog = get_catalog()
         try:
+            catalog = get_catalog(telescope_id)
             mount_frame = load_session_mount_frame(telescope_id)
             provider = catalog.make_provider(kind, target_id, mount_frame)
         except (KeyError, NotImplementedError, TypeError, OSError, ValueError) as exc:

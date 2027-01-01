@@ -840,3 +840,31 @@ def test_form_preserves_per_mount_site_and_identity_after_renumber(monkeypatch):
     )
     assert cfg.seestars == [dict(prior, device_num=1)]
     assert dict(cfg._dict["seestars"][0]) == cfg.seestars[0]
+
+
+def test_registered_topology_stays_pinned_until_restart():
+    cfg = make_loaded_config()
+    a = dict(ip_address="a.local", name="A", device_num=1)
+    b = dict(
+        ip_address="b.local", name="B", device_num=2, state_id="beta", init_alt=234
+    )
+    cfg.seestars = [a, b]
+    cfg.pin_registered_devices()
+    cfg.load_from_form(
+        FakeRequest(_base_form_media(ss_name="B", ss_ip_address="b.local"))
+    )
+    assert cfg.restart_required
+    assert cfg.seestars == [a, b]
+    assert dict(cfg._dict["seestars"][0]) == dict(b, device_num=1)
+    cfg.load("", preloaded_dict=cfg._dict)
+    assert cfg.seestars == [a, b]
+    assert cfg.restart_required
+
+
+def test_reject_ambiguous_device_identity():
+    cfg = make_loaded_config()
+    cfg.seestars = [
+        dict(device_num=i, ip_address=f"{i}.local", state_id="alpha") for i in (1, 2)
+    ]
+    with pytest.raises(ValueError, match="unique"):
+        cfg.pin_registered_devices()

@@ -3088,7 +3088,7 @@ def _patch_live_tracker_manager(monkeypatch, start_impl):
         def start(self, session):
             start_impl(session)
 
-    monkeypatch.setattr(lt, "get_catalog", lambda: _Catalog())
+    monkeypatch.setattr(lt, "get_catalog", lambda tid: _Catalog())
     monkeypatch.setattr(lt, "load_session_mount_frame", lambda tid: object())
     monkeypatch.setattr(lt, "get_manager", lambda: _Manager())
     monkeypatch.setattr(lt, "LiveTrackSession", lambda **kw: object())
