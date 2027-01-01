@@ -34,9 +34,9 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
         self.raw_img_size: Tuple[Optional[int], Optional[int]] = [None, None]
         self.latest_image = None
         self.StarProcessors: List[ImageProcessor] = [GraxpertStretch()]
-        # Called with each successfully decoded stacked-image reply (receive
-        # thread), so consumers can tell a stack reply from a preview frame.
-        self.on_stack_image: Optional[Callable[[np.ndarray], None]] = None
+        # Binary headers echo a single byte of the request ID. Reserve one
+        # distinct slot per outstanding fetch until its reply or disconnect.
+        self._stack_requests: dict[int, Callable[[np.ndarray], bool]] = {}
         self.imaging_listener = SeestarImagerProtocol.ImagingListener(self)
         self.add_listener(self.imaging_listener)
 
@@ -55,7 +55,8 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
             pass
 
         def on_disconnect(self):
-            pass
+            with self.protocol.lock:
+                self.protocol._stack_requests.clear()
 
     # enable mode - stream, preview, stacking
 
@@ -65,6 +66,24 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
 
     def start_preview(self):
         self.send_message('{"id": 21, "method": "begin_streaming"}' + "\r\n")
+
+    def request_stack(self, on_image: Callable[[np.ndarray], bool]) -> bool:
+        # Keep the conventional ID 23 when there is no overlap. IDs 21/22
+        # are reserved for preview, and ID 2 for heartbeats.
+        with self.lock:
+            for request_id in range(23, 256):
+                if request_id not in self._stack_requests:
+                    self._stack_requests[request_id] = on_image
+                    break
+            else:
+                self.logger.error("All stack image request IDs are in use")
+                return False
+
+        # A timeout leaves delivery uncertain. Keep the slot reserved, so
+        # a late frame can never be associated with a newer request.
+        return self.send_message(
+            f'{{"id": {request_id}, "method": "get_stacked_img"}}\r\n'
+        )
 
     def stop_preview(self):
         with self.lock:
@@ -190,6 +209,8 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
 
     def _run_receive_message(self):
         if self.is_connected():
+            with self.lock:
+                source = self._s
             header = self.recv_exact(80)
             size, _id, width, height = self.parse_header(header)
             data = None
@@ -208,11 +229,14 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
                 if _id == 21:  # Preview frame
                     # print("HANDLE preview frame")
                     self.handle_preview_frame(width, height, data)
-                elif _id == 23:
-                    # print("HANDLE stack")
-                    self.handle_stack(width, height, data)
                 else:
-                    return
+                    with self.lock:
+                        if source is not self._s:
+                            return  # an older connection cannot consume a new slot
+                        on_image = self._stack_requests.pop(_id, None)
+                    if on_image is None:
+                        return
+                    self.handle_stack(width, height, data, on_image)
 
                 self._received_frame += 1
                 if self.raw_img is not None:
@@ -303,39 +327,29 @@ class SeestarImagerProtocol(SeestarBinaryProtocol):
             # save the raw frames
             pass
 
-    def handle_stack(self, width, height, data):
-        # for stacking, we have to extract zipfile
-        stacked = None
+    def handle_stack(self, width, height, data, on_image=None):
         try:
-            zip_file = BytesIO(data)
-            with zipfile.ZipFile(zip_file) as zip:
-                contents = {name: zip.read(name) for name in zip.namelist()}
-                self.raw_img = contents["raw_data"]
-                self.raw_img_size = [width, height]
-                self.latest_image = self.convert_star_image(self.raw_img, width, height)
-                if self.latest_image is None:
-                    self.raw_img = None
-                    self.raw_img_size = [None, None]
-                else:
-                    stacked = self.latest_image
-
-            # xxx Temp hack: just disconnect for now...
-            # xxx Ideally we listen for an event that stack count has increased, or we track the stack
-            #     count ourselves...
-            # if self.is_gazing and self.exposure_mode == "stack":
-            #    self.disconnect()
-            #    self.reconnect()
-        except Exception as e:
-            self.logger.error(f"Exception handling zip stack: {e}")
+            with zipfile.ZipFile(BytesIO(data)) as archive:
+                raw = archive.read("raw_data")
+            stacked = self.convert_star_image(raw, width, height)
+        except Exception as exc:
+            self.logger.error(f"Exception handling zip stack: {exc}")
+            stacked = None
+        if stacked is None:
             self.raw_img = None
             self.raw_img_size = [None, None]
+            return
 
-        # A consumer's error is not a decode failure.
-        if stacked is not None and self.on_stack_image is not None:
+        if on_image is not None:
             try:
-                self.on_stack_image(stacked)
-            except Exception as e:
-                self.logger.error(f"Exception in stack image consumer: {e}")
+                if on_image(stacked) is False:
+                    return  # stale request, also leave the live view unchanged
+            except Exception as exc:
+                self.logger.error(f"Exception in stack image consumer: {exc}")
+        with self.lock:
+            self.raw_img = raw
+            self.raw_img_size = [width, height]
+            self.latest_image = stacked
 
     def convert_star_image(
         self, raw_image: np.array, width: int, height: int

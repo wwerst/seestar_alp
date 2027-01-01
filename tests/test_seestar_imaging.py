@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from device import seestar_imaging
+from device.protocols.imager import SeestarImagerProtocol
 
 
 class DummyLogger:
@@ -50,6 +51,8 @@ VIEW_REQUEST = ("get_view_state", seestar_imaging.SNAPSHOT_VIEW_CMDID)
 
 
 class FakeComm:
+    request_stack = SeestarImagerProtocol.request_stack
+
     def __init__(self, **_kwargs):
         self._connected = True
         self.exposure_mode = None
@@ -57,7 +60,9 @@ class FakeComm:
         self.sent = []
         self._streaming = False
         self.StarProcessors = []
-        self.on_stack_image = None
+        self.lock = threading.RLock()
+        self._stack_requests = {}
+        self.logger = _kwargs["logger"]
 
     def start(self):
         return None
@@ -186,11 +191,13 @@ def test_request_stacked_image_emits_protocol_message(monkeypatch):
 
 def _count_stack_requests(monkeypatch, imager):
     called = {"stack": 0}
-    monkeypatch.setattr(
-        imager,
-        "request_stacked_image",
-        lambda: called.__setitem__("stack", called["stack"] + 1),
-    )
+    send = imager.request_stacked_image
+
+    def counted_send():
+        called["stack"] += 1
+        send()
+
+    monkeypatch.setattr(imager, "request_stacked_image", counted_send)
     return called
 
 
@@ -212,9 +219,10 @@ def _stack_event(imager, stacked, dropped=0):
     )
 
 
-def _stack_reply(imager, value):
+def _stack_reply(imager, value, request_id=23, shape=(2, 2, 3)):
     """A stacked-image reply arriving on the imaging socket (receive thread)."""
-    imager.comm.on_stack_image(np.full((2, 2, 3), value, dtype=np.uint16))
+    on_image = imager.comm._stack_requests.pop(request_id)
+    return on_image(np.full(shape, value, dtype=np.uint16))
 
 
 def _reader(monkeypatch):
@@ -247,6 +255,15 @@ def test_stack_replies_are_not_held_without_a_snapshot_reader(monkeypatch):
     _stack_event(imager, 5)
     _stack_reply(imager, 50)
 
+    assert imager._stack_image is None
+
+
+def test_live_view_accepts_in_flight_reply_after_a_dropped_frame(monkeypatch):
+    imager = make_imager(monkeypatch)
+    imager.is_live_viewing = True
+    _stack_event(imager, 1)
+    _stack_event(imager, 1, dropped=1)
+    assert _stack_reply(imager, 50) is True
     assert imager._stack_image is None
 
 
@@ -336,7 +353,7 @@ def test_snapshot_is_downscaled_to_the_size_cap(monkeypatch):
     imager = _reader(monkeypatch)
     _count_stack_requests(monkeypatch, imager)
     _stack_event(imager, 5)
-    imager.comm.on_stack_image(np.full((128, 72, 3), 500, dtype=np.uint16))
+    _stack_reply(imager, 500, shape=(128, 72, 3))
 
     jpeg = imager.get_snapshot().jpeg
     decoded = seestar_imaging.cv2.imdecode(
@@ -368,7 +385,7 @@ def test_snapshot_never_serves_a_non_stack_image(monkeypatch):
     assert called["stack"] == 1
 
 
-def test_delayed_reply_is_bound_to_the_stack_current_on_arrival(monkeypatch):
+def test_delayed_reply_is_bound_to_the_requested_stack_frame(monkeypatch):
     # An older stacked image is held (count 5). A reader asks while the stack
     # is at 6: it gets the held image labelled 5, never relabelled 6, until
     # the reply for 6 actually arrives.
@@ -420,6 +437,38 @@ def test_new_stack_drops_the_previous_stacks_image(monkeypatch):
     assert imager.get_snapshot().stack_frame == 1
 
 
+@pytest.mark.parametrize("old_first", [True, False])
+def test_in_flight_old_stack_cannot_replace_the_new_one(monkeypatch, old_first):
+    imager = _reader(monkeypatch)
+    _stack_event(imager, 287)
+    _stack_event(imager, 1)
+    assert imager.get_snapshot() is None
+
+    if old_first:
+        assert _stack_reply(imager, 500, request_id=23) is False
+        assert imager.get_snapshot() is None
+    assert _stack_reply(imager, 1200, request_id=24) is True
+    current = imager.get_snapshot()
+    if not old_first:
+        assert _stack_reply(imager, 500, request_id=23) is False
+    assert current.stack_frame == 1
+    assert imager.get_snapshot() is current
+    assert np.all(imager._stack_image.image == 1200)
+
+
+def test_same_stack_replies_are_bound_to_request_time(monkeypatch):
+    imager = _reader(monkeypatch)
+    _stack_event(imager, 5)
+    _stack_event(imager, 6)
+    _stack_reply(imager, 50, request_id=23)
+    assert imager.get_snapshot().stack_frame == 5
+    _stack_event(imager, 7)
+    _stack_reply(imager, 70, request_id=23)
+    assert _stack_reply(imager, 60, request_id=24) is False
+    assert imager.get_snapshot().stack_frame == 7
+    assert np.all(imager._stack_image.image == 70)
+
+
 def test_snapshot_encodes_once_per_stack_reply(monkeypatch):
     imager = _reader(monkeypatch)
     _count_stack_requests(monkeypatch, imager)
@@ -436,6 +485,7 @@ def test_snapshot_encodes_once_per_stack_reply(monkeypatch):
 
     first = imager.get_snapshot()
     again = imager.get_snapshot()
+    imager.request_stacked_image()
     _stack_reply(imager, 60)
     newer = imager.get_snapshot()
 
@@ -490,6 +540,7 @@ def test_newer_reply_for_the_same_stack_during_encode_is_still_served(
 
     class NewerReplyMidEncode:
         def process(self, image):
+            imager.request_stacked_image()
             _stack_reply(imager, 60)
             return image
 
@@ -754,7 +805,7 @@ def test_stack_reply_is_held_downscaled(monkeypatch):
     imager = _reader(monkeypatch)
     _count_stack_requests(monkeypatch, imager)
     _stack_event(imager, 5)
-    imager.comm.on_stack_image(np.full((128, 72, 3), 500, dtype=np.uint16))
+    _stack_reply(imager, 500, shape=(128, 72, 3))
 
     assert imager._stack_image.image.shape[:2] == (32, 18)
 
