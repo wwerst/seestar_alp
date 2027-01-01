@@ -581,6 +581,21 @@ def test_05_htmx_fragment_endpoints(front_sim_bridge):
             assert len(resp.text.strip()) > 0
 
 
+def test_auth_warning_poll_after_authentication(front_sim_bridge, monkeypatch):
+    client = front_sim_bridge["client"]
+    monkeypatch.setattr(front_app, "check_needs_auth", lambda tid: tid == 1)
+    page = client.simulate_get("/1/")
+    assert 'hx-get="/1/auth-status"' in page.text
+    headers = {"HX-Request": "true", "HX-Target": "auth-warning-container"}
+    warning = client.simulate_get("/1/auth-status", headers=headers)
+    assert "Authentication required" in warning.text
+    monkeypatch.setattr(front_app, "check_needs_auth", lambda tid: False)
+    cleared = client.simulate_get("/1/auth-status", headers=headers)
+    assert cleared.status_code == 204
+    assert cleared.headers["hx-reswap"] == "none"
+    assert not cleared.content
+
+
 def test_06_live_page_mode_routing(front_sim_bridge):
     client = front_sim_bridge["client"]
     for path in ["/1/live", "/1/live/star", "/1/live/moon", "/1/live/scenery"]:
