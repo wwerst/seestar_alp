@@ -211,26 +211,81 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _CAL_PATH = _REPO_ROOT / "device" / "mount_calibration.json"
 
 
-def load_session_mount_frame(telescope_id=None, *, required=False) -> MountFrame:
-    """Read device/mount_calibration.json and build a MountFrame.
+def _revision(path: Path):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
-    Allows an identity frame for a missing file only outside strict mode.
-    Malformed calibrations always raise. Called once per session start — the
-    per-session calibration step writes a new JSON and the next track
-    picks it up.
 
-    Passes ``site=None`` to `from_calibration_json` so an ``observer``
-    block embedded in the calibration (written by
-    `calibrate_rotation.py`) wins over the env-var default. When no
-    observer is embedded, the method falls back to env-var ``build_site()``
-    internally.
+def _coordinates(site: ObserverSite) -> tuple[float, float, float]:
+    return site.lat_deg, site.lon_deg, site.alt_m
+
+
+def load_session_mount_frame(
+    telescope_id=None, *, required=False, use_calibration=True
+) -> MountFrame:
+    """Bind the session to a device, observer and calibration revision.
+
+    Preserve offline use without a telescope id. On a managed mount, a
+    relocated observer must recalibrate before reusing the old orientation.
     """
-    from device.scope_state import scope_path
+    from device.scope_state import observer_site, scope_key, scope_path
 
-    path = _CAL_PATH if telescope_id is None else scope_path(_CAL_PATH, telescope_id)
-    if required or path.exists():
-        return MountFrame.from_calibration_json(path)
-    return MountFrame.from_identity_enu()
+    if telescope_id is None:
+        if required or (use_calibration and _CAL_PATH.exists()):
+            return MountFrame.from_calibration_json(_CAL_PATH)
+        return MountFrame.from_identity_enu()
+
+    key = scope_key(telescope_id)
+    path = scope_path(_CAL_PATH, telescope_id)
+    version = _revision(path)
+    cal = None
+    alt = None
+    if required or (use_calibration and version is not None):
+        with path.open(encoding="utf-8") as stream:
+            cal = json.load(stream)
+        if not isinstance(cal, dict):
+            raise ValueError("expected calibration object")
+        if "observer" in cal:
+            obs = cal["observer"]
+            if (
+                not isinstance(obs, dict)
+                or not {"lat_deg", "lon_deg", "alt_m"} <= obs.keys()
+            ):
+                raise ValueError("incomplete calibration observer")
+            alt = float(obs["alt_m"])
+
+    site = observer_site(telescope_id, alt_m=alt)
+    if alt is not None:
+        # Allow round-off at the last saved decimal place (~1 metre).
+        if not (
+            abs(float(obs["lat_deg"]) - site.lat_deg) <= 1e-5
+            and abs(float(obs["lon_deg"]) - site.lon_deg) <= 1e-5
+            and math.isfinite(alt)
+        ):
+            raise ValueError("observer differs from calibration site; recalibrate")
+
+    def verify():
+        if (
+            scope_key(telescope_id) != key
+            or scope_path(_CAL_PATH, telescope_id) != path
+            or _revision(path) != version
+            or _coordinates(observer_site(telescope_id, alt_m=alt))
+            != _coordinates(site)
+        ):
+            raise ValueError(
+                "device, observer or calibration changed; restart tracking"
+            )
+
+    frame = (
+        MountFrame.from_calibration_data(cal, site=site)
+        if cal is not None
+        else MountFrame.from_identity_enu(site)
+    )
+    verify()
+    return replace(frame, verify_session=verify)
 
 
 # ---------- TargetCatalog --------------------------------------------
@@ -577,11 +632,12 @@ class TargetCatalog:
         *,
         live_enabled: bool = True,
         session: requests.Session | None = None,
+        site: ObserverSite | None = None,
     ) -> None:
         self.root = Path(trajectory_root) if trajectory_root else _DEFAULT_TRAJ_DIR
         self._live_enabled = bool(live_enabled)
         self._session = session or requests.Session()
-        self._site: ObserverSite | None = None
+        self._site = site
         self._live_buffers: dict[str, _LiveBuffer] = {}
         self._live_lock = threading.Lock()
         self._live_thread: threading.Thread | None = None
@@ -1954,16 +2010,21 @@ def get_manager() -> LiveTrackManager:
         return _MANAGER
 
 
-_CATALOG: TargetCatalog | None = None
+_CATALOGS: dict[int | None, TargetCatalog] = {}
 _CATALOG_LOCK = threading.Lock()
 
 
-def get_catalog() -> TargetCatalog:
-    global _CATALOG
+def get_catalog(telescope_id=None) -> TargetCatalog:
+    """Keep polling and ranking attached to the same observer as tracking."""
+    tid = None if telescope_id is None else int(telescope_id)
+    site = load_session_mount_frame(tid).site if tid is not None else build_site()
     with _CATALOG_LOCK:
-        if _CATALOG is None:
-            _CATALOG = TargetCatalog()
-        return _CATALOG
+        catalog = _CATALOGS.get(tid)
+        if catalog is None or _coordinates(catalog._site_lazy()) != _coordinates(site):
+            if catalog is not None:
+                catalog.close()
+            catalog = _CATALOGS[tid] = TargetCatalog(site=site)
+        return catalog
 
 
 # Silence "imported but unused" for types only referenced in annotations.
