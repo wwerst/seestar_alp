@@ -158,6 +158,54 @@ class _MoveClock:
         return elapsed
 
 
+def _check_tick_path(
+    cli,
+    cmd,
+    clock,
+    read_start,
+    az,
+    el,
+    previous_rate,
+    loc,
+    frame,
+    *,
+    limits=None,
+    tracker=None,
+    el_min_deg=None,
+    el_max_deg=None,
+    unstowing=False,
+    homing=False,
+):
+    """Only authorize a refresh while the measured command path is valid."""
+    from device.sun_safety import check_command_path, command_sun_options
+
+    if cmd.speed:
+        options = command_sun_options(getattr(cli, "device", None), frame, loc)
+        reason, message = check_command_path(
+            tracker.cum_az_deg if tracker is not None else az,
+            el,
+            cmd.angle,
+            cmd.speed,
+            cmd.dur_sec,
+            frame=frame,
+            encoder_az=az,
+            options=options,
+            limits=limits,
+            el_min_deg=el_min_deg,
+            el_max_deg=el_max_deg,
+            age_s=time.monotonic() - read_start,
+            previous_rate=previous_rate,
+            unstowing=unstowing,
+            homing=homing,
+        )
+        if reason:
+            raise MotionCommandError(f"{reason}: {message}")
+        if time.monotonic() - read_start > 2:
+            raise MotionCommandError("encoder reading expired during path check")
+    clock.check_deadline()
+    return cmd.speed / SPEED_PER_DEG_PER_SEC
+
+
 class MotionCancelled(Exception):
     """A caller requested cancellation of an in-progress move."""
 
@@ -385,6 +433,7 @@ def move_azimuth_to_ff(
     converged_ticks_required: int = 2,
     fallback_residual_deg: float = 2.0,
     fallback_goto_fn: Optional[FallbackGotoFn] = None,
+    mount_frame: Any = None,
 ) -> tuple[float, float, dict]:
     """Closed-loop FF+FB azimuth mover.
 
@@ -465,11 +514,13 @@ def move_azimuth_to_ff(
     # usable cable range, and plan in cumulative (unwrapped) space via
     # `wrap_target=False`. Otherwise fall back to the legacy wrapped
     # planner with `az_forbidden_deg`.
-    use_cumulative = az_limits is not None and az_tracker is not None
+    if az_limits is not None and az_tracker is None:
+        raise ValueError("cable limits require an azimuth tracker")
+    use_cumulative = az_limits is not None
     if use_cumulative:
         from device.plant_limits import pick_cum_target
 
-        p0_plan = az_tracker.cum_az_deg
+        p0_plan = az_tracker.update(cur_az_deg)
         p_target_plan = pick_cum_target(
             cum_cur_deg=p0_plan,
             wrapped_cur_deg=cur_az_deg,
@@ -551,13 +602,14 @@ def move_azimuth_to_ff(
     # motor-stop. Without this guard, the post-loop speed_move(cli, 0, 0, 1)
     # is bypassed and the motor free-runs until the VC_CMD_DUR_S TTL
     # expires — bounded uncommanded motion of up to v_max × 5 s ≈ 30°.
+    previous_rate = 0.0
     with _motor_stop_on_exit(cli):
         while True:
             now = time.monotonic()
             t_rel = now - t_wall_start
 
             # Measure plant first so the correction uses fresh data.
-            _, measured_az, fw_t_now = measure_altaz_timed(cli, loc)
+            measured_alt, measured_az, fw_t_now = measure_altaz_timed(cli, loc)
 
             # Advance cumulative tracker (if any) with the fresh wrapped reading.
             if az_tracker is not None:
@@ -612,7 +664,19 @@ def move_azimuth_to_ff(
             speed_cmd = cmd.speed
             angle_cmd = cmd.angle
 
-            clock.check_deadline()
+            previous_rate = _check_tick_path(
+                cli,
+                cmd,
+                clock,
+                now,
+                measured_az,
+                measured_alt,
+                previous_rate,
+                loc,
+                mount_frame,
+                limits=az_limits,
+                tracker=az_tracker,
+            )
             speed_move(cli, speed_cmd, angle_cmd, cmd.dur_sec)
             stats["commands_issued"] += 1
 
@@ -678,6 +742,8 @@ def move_azimuth_to_ff(
 
     measured_alt, measured_az = measure_altaz(cli, loc)
     stats["final_residual_deg"] = wrap_pm180(target_az_deg - measured_az)
+    if az_tracker is not None:
+        az_tracker.update(measured_az)
     stats["ticks"] = tick_idx
     stats["iterations"] = tick_idx  # compat
     if tick_dts:
@@ -900,6 +966,7 @@ def move_elevation_to_ff(
     arrive_tolerance_deg: float = 0.3,
     settle_max_s: float = 5.0,
     converged_ticks_required: int = 2,
+    mount_frame: Any = None,
 ) -> tuple[float, float, dict]:
     """Closed-loop FF+FB elevation mover.
 
@@ -1003,12 +1070,13 @@ def move_elevation_to_ff(
     # Wrap the FF tick-loop in _motor_stop_on_exit; same rationale as
     # move_azimuth_to_ff (ensures motor-stop runs even on
     # SunSafetyLocked / RPC error mid-loop).
+    previous_rate = 0.0
     with _motor_stop_on_exit(cli):
         while True:
             now = time.monotonic()
             t_rel = now - t_wall_start
 
-            measured_alt, _, fw_t_now = measure_altaz_timed(cli, loc)
+            measured_alt, measured_az, fw_t_now = measure_altaz_timed(cli, loc)
 
             t_plant = clock.sample(fw_t_now, t_rel)
             t_plant_clamped = max(0.0, min(t_plant, traj.total_duration))
@@ -1041,7 +1109,19 @@ def move_elevation_to_ff(
             speed_cmd = cmd.speed
             angle_cmd = cmd.angle
 
-            clock.check_deadline()
+            previous_rate = _check_tick_path(
+                cli,
+                cmd,
+                clock,
+                now,
+                measured_az,
+                measured_alt,
+                previous_rate,
+                loc,
+                mount_frame,
+                el_min_deg=el_min_deg,
+                el_max_deg=el_max_deg,
+            )
             speed_move(cli, speed_cmd, angle_cmd, cmd.dur_sec)
             stats["commands_issued"] += 1
 
@@ -1155,6 +1235,7 @@ def move_to_ff(
     converged_ticks_required: int = 2,
     force_cum_az_target: Optional[float] = None,
     stop_signal: threading.Event | None = None,
+    mount_frame: Any = None,
 ) -> tuple[float, float, dict]:
     """Closed-loop FF+FB 2-axis mover — az and el simultaneously.
 
@@ -1191,9 +1272,11 @@ def move_to_ff(
     # used as the cumulative planning target directly — needed for
     # cable-recentering, where the caller wants to unwind to cum=0 even
     # when the short wrapped path would go the other way.
-    use_cum = az_limits is not None and az_tracker is not None
+    if az_limits is not None and az_tracker is None:
+        raise ValueError("cable limits require an azimuth tracker")
+    use_cum = az_limits is not None
     if use_cum:
-        p0_az = az_tracker.cum_az_deg
+        p0_az = az_tracker.update(cur_az_deg)
         if force_cum_az_target is not None:
             if not az_limits.contains_cum(force_cum_az_target):
                 raise ValueError(
@@ -1289,6 +1372,14 @@ def move_to_ff(
         stats["final_residual_az_deg"] = wrap_pm180(target_az_deg - measured_az)
         stats["final_residual_el_deg"] = target_el_deg - measured_alt
         stats["final_residual_deg"] = stats["final_residual_az_deg"]
+        stats["converged"] = (
+            max(
+                abs(stats["final_residual_az_deg"]), abs(stats["final_residual_el_deg"])
+            )
+            <= arrive_tolerance_deg
+        )
+        if az_tracker is not None:
+            az_tracker.update(measured_az)
         return measured_alt, measured_az, stats
 
     if position_logger is not None:
@@ -1320,6 +1411,7 @@ def move_to_ff(
     # Wrap the FF tick-loop in _motor_stop_on_exit; same rationale as
     # move_azimuth_to_ff (ensures motor-stop runs even on
     # SunSafetyLocked / RPC error mid-loop).
+    previous_rate = 0.0
     with _motor_stop_on_exit(cli):
         while True:
             now = time.monotonic()
@@ -1383,8 +1475,30 @@ def move_to_ff(
             speed_cmd = cmd.speed
             angle_cmd = cmd.angle
 
+            previous_rate = _check_tick_path(
+                cli,
+                cmd,
+                clock,
+                now,
+                measured_az,
+                measured_alt,
+                previous_rate,
+                loc,
+                mount_frame,
+                limits=az_limits,
+                tracker=az_tracker,
+                el_min_deg=el_min_deg,
+                el_max_deg=el_max_deg,
+                unstowing=cur_el_deg <= -85 and cur_az_deg == target_az_deg,
+                homing=use_cum
+                and force_cum_az_target == 0
+                and p0_az
+                in (
+                    az_limits.ccw_hard_stop_cum_deg,
+                    az_limits.cw_hard_stop_cum_deg,
+                ),
+            )
             _check_cancelled(stop_signal)
-            clock.check_deadline()
             speed_move(cli, speed_cmd, angle_cmd, cmd.dur_sec)
             stats["commands_issued"] += 1
 
@@ -1460,6 +1574,15 @@ def move_to_ff(
     stats["final_residual_az_deg"] = wrap_pm180(target_az_deg - measured_az)
     stats["final_residual_el_deg"] = target_el_deg - measured_alt
     stats["final_residual_deg"] = stats["final_residual_az_deg"]
+    stats["converged"] = (
+        stats["converged"]
+        and max(
+            abs(stats["final_residual_az_deg"]), abs(stats["final_residual_el_deg"])
+        )
+        <= arrive_tolerance_deg
+    )
+    if az_tracker is not None:
+        az_tracker.update(measured_az)
     stats["ticks"] = tick_idx
     stats["iterations"] = tick_idx
     if tick_dts:
@@ -1718,10 +1841,7 @@ def goto_origin(
         force_cum_az_target=0.0,
     )
 
-    try:
-        tracker.save()
-    except OSError:
-        pass
+    tracker.save()
 
     stats["hard_stop_direction"] = chosen
     stats["hard_stop_az_at_stall"] = az_at_stop

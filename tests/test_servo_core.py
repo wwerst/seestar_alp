@@ -37,6 +37,7 @@ import pytest
 from device.plant_limits import AzimuthLimits, CumulativeAzTracker
 from device.reference_provider import ReferenceSample
 from device.velocity_controller import (
+    MotionCommandError,
     move_azimuth_to_ff,
     move_elevation_to_ff,
     move_to_ff,
@@ -153,7 +154,7 @@ def _install_clock(clock: FakeClock, *, streaming: bool = False):
         # Pin the per-tick sun net to "safe" so the streaming trace is
         # independent of the wall-clock date/sun position.
         saved_sun = sc._is_sun_safe
-        sc._is_sun_safe = lambda az, el: (True, "")
+        sc._is_sun_safe = lambda az, el, **kw: (True, "")
     try:
         yield
     finally:
@@ -294,7 +295,12 @@ def _run_el_clamped() -> list[tuple[int, int, int]]:
     clock = FakeClock()
     cli = _fresh_mount(clock)
     cli.set_position(az_deg=0.0, el_deg=20.0)
-    with _install_clock(clock):
+    # This trace intentionally stops early. Holding the next command
+    # through expiry plus braking would exceed the configured limit.
+    with (
+        _install_clock(clock),
+        pytest.raises(MotionCommandError, match="elevation_limit"),
+    ):
         move_elevation_to_ff(
             cli,
             target_el_deg=80.0,
@@ -560,26 +566,6 @@ GOLDEN: dict[str, list[tuple[int, int, int]]] = {
         (1358, 90, 5),
         (1312, 90, 5),
         (1285, 90, 5),
-        (1258, 90, 5),
-        (1237, 90, 5),
-        (1222, 90, 5),
-        (1211, 90, 5),
-        (1203, 90, 5),
-        (1199, 90, 5),
-        (1195, 90, 5),
-        (1193, 90, 5),
-        (1192, 90, 5),
-        (1191, 90, 5),
-        (1191, 90, 5),
-        (503, 90, 5),
-        (26, 270, 5),
-        (168, 270, 5),
-        (122, 270, 5),
-        (95, 270, 5),
-        (69, 270, 5),
-        (48, 270, 5),
-        (32, 270, 5),
-        (21, 270, 5),
         (0, 0, 1),
     ],
     "el_noop": [],
@@ -666,7 +652,8 @@ GOLDEN: dict[str, list[tuple[int, int, int]]] = {
 
 
 @pytest.mark.parametrize("name", sorted(_RUNNERS))
-def test_golden(name: str) -> None:
+def test_golden(name: str, monkeypatch) -> None:
+    monkeypatch.setattr("device.sun_safety.is_sun_safe", lambda *a, **kw: (True, ""))
     expected = GOLDEN[name]
     got = _RUNNERS[name]()
     assert got == expected, (
