@@ -365,6 +365,7 @@ def test_stop_scheduler_transitions_and_calls_ops(seestar):
     seestar.play_sound = lambda *_: called.__setitem__("sound", called["sound"] + 1)
     seestar.schedule["state"] = "working"
 
+    seestar.schedule["is_stacking"] = True
     result = seestar.stop_scheduler({})
     assert result["code"] == 0
     assert seestar.schedule["state"] == "stopped"
@@ -492,7 +493,7 @@ def test_goto_target_sends_expected_request(monkeypatch, seestar):
     seestar.is_goto = lambda: False
     seestar.mark_op_state = lambda *args, **kwargs: None
     seestar.send_message_param_sync = lambda payload: (
-        captured.setdefault("payload", payload) or {"result": "ok"}
+        captured.setdefault("payload", payload) and {"result": "ok"}
     )
     monkeypatch.setattr(
         "device.seestar_device.Util.parse_coordinate", lambda *args, **kwargs: FakeCoord
@@ -3042,8 +3043,21 @@ def test_start_up_thread_fn_sends_pi_set_time_as_object_and_logs_failure(
     assert warnings, "a failed pi_set_time must be logged as a warning, not swallowed"
 
 
+def _advance_exposure_clock(monkeypatch):
+    # The exposure timer measures elapsed active time, so skipping real
+    # sleeps in these worker tests needs a matching monotonic clock.
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr("device.scheduler.monotonic", lambda: now)
+    monkeypatch.setattr("device.seestar_device.time.sleep", advance)
+
+
 def test_spectra_thread_and_start_item(monkeypatch, seestar):
-    monkeypatch.setattr("device.seestar_device.time.sleep", lambda _s: None)
+    _advance_exposure_clock(monkeypatch)
 
     class FakeCoord:
         ra = SimpleNamespace(hour=1.5)
@@ -3300,6 +3314,8 @@ def test_schedule_crud_import_export_and_shortcuts(monkeypatch, seestar, tmp_pat
     assert seestar.create_schedule({}) == "scheduler is still active"
 
     seestar.schedule["state"] = "stopping"
+    assert seestar.create_schedule({}) == "scheduler is still active"
+    seestar.schedule["state"] = "stopped"
     out = seestar.create_schedule({"schedule_id": "abc"})
     assert out["schedule_id"] == "abc"
     assert out["state"] == "stopped"
@@ -3337,7 +3353,7 @@ def test_schedule_crud_import_export_and_shortcuts(monkeypatch, seestar, tmp_pat
     )
     assert imported["state"] == "stopped"
 
-    monkeypatch.setattr(seestar, "start_scheduler", lambda _p: {"ok": True})
+    monkeypatch.setattr(seestar, "_start_schedule", lambda *_a: {"ok": True})
     seestar.schedule["state"] = "stopped"
     assert (
         seestar.start_mosaic({"ra": 1.0, "dec": 2.0, "is_j2000": False})["ok"] is True
@@ -3408,7 +3424,7 @@ def test_scheduler_thread_fn_multiple_actions(monkeypatch, seestar):
         ]
     )
     seestar.schedule["item_number"] = 1
-    seestar.schedule["state"] = "stopped"
+    seestar.schedule["state"] = "working"
     seestar.schedule["is_skip_requested"] = False
 
     monkeypatch.setattr(seestar, "play_sound", lambda _sid: None)
@@ -3446,7 +3462,7 @@ def test_scheduler_thread_fn_shutdown_branch(monkeypatch, seestar):
         [{"schedule_item_id": "x", "action": "shutdown", "params": {}}]
     )
     seestar.schedule["item_number"] = 1
-    seestar.schedule["state"] = "stopped"
+    seestar.schedule["state"] = "working"
 
     calls = []
     monkeypatch.setattr(seestar, "play_sound", lambda _sid: None)
@@ -3561,7 +3577,7 @@ def test_stop_scheduler_mark_wait_guest_and_watch(monkeypatch, seestar, tmp_path
 
 
 def test_mosaic_thread_fn_happy_path(monkeypatch, seestar):
-    monkeypatch.setattr("device.seestar_device.time.sleep", lambda _s: None)
+    _advance_exposure_clock(monkeypatch)
     monkeypatch.setattr("device.seestar_device.sleep", lambda _s: None)
     monkeypatch.setattr(
         "device.seestar_device.Util.mosaic_next_center_spacing", lambda *_a: [0.1, 0.2]
@@ -3598,7 +3614,7 @@ def test_mosaic_thread_fn_happy_path(monkeypatch, seestar):
 
 
 def test_framed_mosaic_thread_fn_happy_path(monkeypatch, seestar):
-    monkeypatch.setattr("device.seestar_device.time.sleep", lambda _s: None)
+    _advance_exposure_clock(monkeypatch)
     monkeypatch.setattr("device.seestar_device.sleep", lambda _s: None)
     monkeypatch.setattr(seestar, "mosaic_goto_inner_worker", lambda *_a, **_k: True)
     monkeypatch.setattr(seestar, "set_target_name", lambda _n: {"ok": True})
@@ -4004,7 +4020,7 @@ def test_scheduler_thread_extra_branches(monkeypatch, seestar):
             {"schedule_item_id": "o2", "action": "scope_get_time"},
         ]
     )
-    seestar.schedule["state"] = "stopped"
+    seestar.schedule["state"] = "working"
     seestar.schedule["item_number"] = 1
     seestar.schedule["is_skip_requested"] = True
     seestar.play_sound = lambda _sid: None
@@ -5308,26 +5324,15 @@ def test_start_framed_mosaic_creates_and_starts_schedule(monkeypatch, seestar):
     seestar.schedule["state"] = "stopped"
     calls = []
     monkeypatch.setattr(
-        seestar, "create_schedule", lambda p: calls.append(("create_schedule", p))
+        seestar, "scheduler_thread_fn", lambda: calls.extend(seestar.schedule["list"])
     )
-    monkeypatch.setattr(
-        seestar,
-        "add_schedule_item",
-        lambda item: calls.append(("add_schedule_item", item)),
-    )
-    monkeypatch.setattr(
-        seestar, "start_scheduler", lambda p: calls.append(("start_scheduler", p))
-    )
-
     params = {"target_name": "T", "ra": 1, "dec": 2}
     seestar.start_framed_mosaic(params)
+    seestar.scheduler_thread.join(timeout=2)
 
-    assert calls[0] == ("create_schedule", params)
-    assert calls[1] == (
-        "add_schedule_item",
-        {"action": "start_framed_mosaic", "params": params},
-    )
-    assert calls[2] == ("start_scheduler", params)
+    assert len(calls) == 1
+    assert calls[0]["action"] == "start_framed_mosaic"
+    assert calls[0]["params"] == params
 
 
 def test_scheduler_thread_fn_dispatches_start_framed_mosaic(monkeypatch, seestar):
@@ -5342,7 +5347,7 @@ def test_scheduler_thread_fn_dispatches_start_framed_mosaic(monkeypatch, seestar
     monkeypatch.setattr(seestar, "play_sound", lambda _v: None)
 
     seestar.schedule = {
-        "state": "stopped",
+        "state": "working",
         "list": [
             {
                 "action": "start_framed_mosaic",
@@ -5430,7 +5435,7 @@ def test_start_mosaic_item_shows_a_skipped_target_in_the_scheduler_state(
 
 def _run_mosaic_panels(monkeypatch, seestar, n_ra, n_dec, check_horizon):
     """Run mosaic_thread_fn; return the panels it slewed to, in order."""
-    monkeypatch.setattr("device.seestar_device.time.sleep", lambda _s: None)
+    _advance_exposure_clock(monkeypatch)
     monkeypatch.setattr("device.seestar_device.sleep", lambda _s: None)
     monkeypatch.setattr(
         "device.seestar_device.Util.mosaic_next_center_spacing", lambda *_a: [0.1, 0.2]
@@ -5624,6 +5629,7 @@ def _run_framed_mosaic(monkeypatch, seestar, scale, angle):
     seestar.is_goto = lambda: False
     seestar.wait_end_op = lambda _op: True
     seestar.start_stack = lambda _params: False  # end the item after the goto
+    seestar.schedule["state"] = "working"
     seestar.schedule["current_item_id"] = "item-1"
     seestar.event_state["scheduler"] = {"cur_scheduler_item": {}}
 
