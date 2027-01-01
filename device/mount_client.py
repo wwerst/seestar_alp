@@ -66,6 +66,13 @@ class InProcessMount:
 
     def __init__(self, seestar: Any, telescope_id: int) -> None:
         self._seestar = seestar
+        # Pin this session to its owner's generation. An operator stop or
+        # emergency preemption invalidates future motion from the same loop,
+        # even after the lockout clears. Ordinary zero-speed ticks and final
+        # stops use the raw RPC and do not themselves advance the generation.
+        authority = getattr(seestar, "_motion", None)
+        send = seestar.send_message_param_sync
+        self._send = authority.bind(send) if authority is not None else send
         # MUST be the telescope-id int, NOT the Seestar object. The FF-loop
         # motor-stop-on-exit consults
         # ``sun_safety_jog_in_progress(getattr(cli, "device", None))``, which
@@ -93,7 +100,7 @@ class InProcessMount:
         if params is not None:
             payload["params"] = params
         try:
-            return self._seestar.send_message_param_sync(payload)
+            return self._send(payload)
         except Exception:
             # The Alpaca action handler swallows any send-side exception into
             # a DevDriverException MethodResponse with no ``"Value"``, so

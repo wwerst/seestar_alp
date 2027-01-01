@@ -412,3 +412,68 @@ def test_in_process_mount_returns_none_after_mid_session_disconnect():
 
     dev.is_connected = True
     assert m.method_sync("scope_get_horiz_coord") == {"result": [10.0, 20.0]}
+
+
+def test_in_process_preemption_reaches_the_socket_writer(monkeypatch):
+    from device import sun_safety
+    from device.motion_authority import MotionAuthority
+    from device.seestar_device import Seestar
+    from device.velocity_controller import MotionCommandError, speed_move, stop_motion
+
+    monkeypatch.setattr(sun_safety, "sun_safety_is_locked_out", lambda tid: False)
+    monkeypatch.setattr(sun_safety, "sun_safety_jog_in_progress", lambda tid: False)
+    writes = []
+
+    class Socket:
+        def sendall(self, data):
+            writes.append(json.loads(data)["params"]["speed"])
+
+    # Exercise the real final check without a socket or a firmware wait.
+    dev = object.__new__(Seestar)
+    dev.device_name = "test"
+    dev.is_connected = True
+    dev.logger = _NullLogger()
+    dev._motion = MotionAuthority(TID)
+    dev._socket_write_lock = threading.Lock()
+    dev._wait_for_reconnect = lambda: True
+    dev._verify_gate = False
+    dev._rpc_session = None
+    dev.s = Socket()
+
+    def send(payload):
+        if dev.send_message(json.dumps(payload)):
+            return {"result": None}
+        return {"error": "refused"}
+
+    dev.send_message_param_sync = send
+    owner = InProcessMount(dev, TID)
+    speed_move(owner, 100, 45, 5)
+    stop_motion(owner)
+    speed_move(owner, 200, 45, 5)
+
+    dev._motion.preempt()
+    with pytest.raises(MotionCommandError, match="refused"):
+        speed_move(owner, 300, 45, 5)
+    stop_motion(owner)
+    speed_move(InProcessMount(dev, TID), 400, 45, 5)
+    assert writes == [100, 0, 200, 0, 400]
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ({"result": None}, True),
+        ({"result": 0, "code": 0}, True),
+        ({"error": {"code": 109}}, False),
+        ({"result": None, "code": 20}, False),
+        ({"result": "Error: Exceeded allotted wait time for result"}, False),
+    ],
+)
+def test_motion_acknowledgements_match_on_both_transports(reply, expected):
+    from device.motor_reply import motion_reply_ok
+
+    params = {"speed": 0, "angle": 0, "dur_sec": 1}
+    local = InProcessMount(_CannedSeestar(reply), TID)
+    assert motion_reply_ok(local.method_sync("scope_speed_move", params)) is expected
+    http = _http_value(_CannedSeestar(reply), "scope_speed_move", params)
+    assert motion_reply_ok(http) is expected
